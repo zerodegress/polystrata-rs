@@ -1,13 +1,18 @@
-use std::fmt;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AppError {
+    #[error("inference queue is full")]
     QueueFull,
+    #[error("{0}")]
     Unavailable(String),
+    #[error("{0}")]
     Stalled(String),
+    #[error("prompt and generation budget exceed the model context window")]
     PromptTooLong,
+    #[error("invalid image input: {0}")]
     ImageInput(String),
+    #[error("context canceled")]
     Canceled,
+    #[error("{0}")]
     Other(String),
 }
 
@@ -60,28 +65,17 @@ impl AppError {
     }
 }
 
-impl fmt::Display for AppError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::QueueFull => f.write_str("inference queue is full"),
-            Self::Unavailable(message) | Self::Stalled(message) | Self::Other(message) => {
-                f.write_str(message)
-            }
-            Self::PromptTooLong => {
-                f.write_str("prompt and generation budget exceed the model context window")
-            }
-            Self::ImageInput(reason) => write!(f, "invalid image input: {reason}"),
-            Self::Canceled => f.write_str("context canceled"),
-        }
-    }
-}
-
-impl std::error::Error for AppError {}
-
 impl From<std::io::Error> for AppError {
     fn from(value: std::io::Error) -> Self {
         Self::Other(value.to_string())
     }
 }
 
-pub const ERR_PROMPT_TOO_LONG: &str = "prompt and generation budget exceed the model context window";
+impl From<anyhow::Error> for AppError {
+    fn from(value: anyhow::Error) -> Self {
+        Self::Other(value.to_string())
+    }
+}
+
+pub const ERR_PROMPT_TOO_LONG: &str =
+    "prompt and generation budget exceed the model context window";

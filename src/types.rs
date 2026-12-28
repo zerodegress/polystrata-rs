@@ -19,13 +19,17 @@ pub fn decode_single<T: DeserializeOwned>(text: &str) -> Result<T, String> {
 
 pub fn format_go_g(value: f64) -> String {
     if value == 0.0 {
-        return if value.is_sign_negative() { "-0".to_string() } else { "0".to_string() };
+        return if value.is_sign_negative() {
+            "-0".to_string()
+        } else {
+            "0".to_string()
+        };
     }
     let abs = value.abs();
     let sci = format!("{abs:e}");
     let (mantissa, exp_text) = sci.split_once('e').unwrap_or((sci.as_str(), "0"));
     let exp: i32 = exp_text.parse().unwrap_or(0);
-    if exp < -4 || exp >= 6 {
+    if !(-4..6).contains(&exp) {
         let sign = if value.is_sign_negative() { "-" } else { "" };
         let exp_sign = if exp < 0 { "-" } else { "+" };
         format!("{sign}{mantissa}e{exp_sign}{:02}", exp.abs())
@@ -64,11 +68,23 @@ impl<'de> Deserialize<'de> for StopSequences {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PenaltyDefaults {
-    #[serde(rename = "repeat_penalty", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "repeat_penalty",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub repeat: Option<f64>,
-    #[serde(rename = "frequency_penalty", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "frequency_penalty",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub frequency: Option<f64>,
-    #[serde(rename = "penalty_last_n", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "penalty_last_n",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub last_n: Option<i64>,
 }
 
@@ -97,13 +113,29 @@ pub struct SamplingDefaults {
     pub top_k: Option<i64>,
     #[serde(rename = "min_p", default, skip_serializing_if = "Option::is_none")]
     pub min_p: Option<f64>,
-    #[serde(rename = "repeat_penalty", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "repeat_penalty",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub repeat: Option<f64>,
-    #[serde(rename = "frequency_penalty", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "frequency_penalty",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub frequency: Option<f64>,
-    #[serde(rename = "presence_penalty", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "presence_penalty",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub presence: Option<f64>,
-    #[serde(rename = "penalty_last_n", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "penalty_last_n",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub last_n: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<Box<SamplingDefaults>>,
@@ -239,11 +271,19 @@ pub struct ContentPart {
 pub struct ChatMessage {
     #[serde(rename = "tool_calls", default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
-    #[serde(rename = "tool_call_id", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "tool_call_id",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
     pub tool_call_id: String,
     pub role: String,
     pub content: String,
-    #[serde(rename = "reasoning_content", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "reasoning_content",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
     pub reasoning: String,
     #[serde(skip)]
     pub parts: Vec<ContentPart>,
@@ -295,10 +335,8 @@ impl<'de> Deserialize<'de> for ChatMessage {
             if let Ok(text) = serde_json::from_str::<String>(raw_content.get()) {
                 content = text;
             } else {
-                let parsed: Vec<RawContentPart> =
-                    serde_json::from_str(raw_content.get()).map_err(|_| {
-                        de::Error::custom("expected text content")
-                    })?;
+                let parsed: Vec<RawContentPart> = serde_json::from_str(raw_content.get())
+                    .map_err(|_| de::Error::custom("expected text content"))?;
                 let mut combined = String::new();
                 for part in parsed {
                     let kind = part.kind.unwrap_or_default();
@@ -481,11 +519,9 @@ impl ChatRequest {
     }
 
     pub fn validate_sampling(&self) -> Result<(), String> {
-        for value in [self.top_k, self.last_n] {
-            if let Some(value) = value {
-                if !(0..=2_147_483_647).contains(&value) {
-                    return Err("invalid top_k or penalty_last_n".to_string());
-                }
+        for value in [self.top_k, self.last_n].into_iter().flatten() {
+            if !(0..=2_147_483_647).contains(&value) {
+                return Err("invalid top_k or penalty_last_n".to_string());
             }
         }
         for param in self.sampling() {
@@ -680,4 +716,3 @@ impl fmt::Display for StopSequences {
 pub fn serialize_json<T: Serialize>(value: &T) -> Result<String, AppError> {
     serde_json::to_string(value).map_err(|err| AppError::other(err.to_string()))
 }
-

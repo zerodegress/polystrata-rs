@@ -12,7 +12,7 @@ name = "polystrata_rs"
 path = "src/lib.rs"
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "process", "io-util", "sync", "time", "signal", "macros", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "process", "io-util", "io-std", "sync", "time", "signal", "macros", "net"] }
 axum = "0.8"
 tower-http = { version = "0.6", features = ["limit", "trace"] }
 tokio-stream = { version = "0.1", features = ["sync"] }

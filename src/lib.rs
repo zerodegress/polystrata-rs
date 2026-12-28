@@ -15,6 +15,7 @@ pub mod profile_lock;
 pub mod proto {
     tonic::include_proto!("backend");
 }
+pub mod runtime;
 pub mod token_frequency;
 pub mod tokenizer;
 pub mod tools;
