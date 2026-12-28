@@ -111,7 +111,9 @@
 
 HTTP 路由：`GET /health`（健康 `{"status":"ok","context_size":N}`，否则 503 `engine_unavailable`）、`GET /stats`（`{model,last_completion}`）、`GET /v1/models`（OpenAI list 单模型 `owned_by:local`）、`POST /v1/chat/completions`、`POST /tokenize`、`POST /detokenize`。错误体统一 `{"error":{"message":...,"type":...}}`。请求体按 `max_request_bytes`（0 时 8MiB）限制，超限映射 400。`Content-Type: application/json`；SSE 使用 `text/event-stream` + `Cache-Control: no-cache`，每个事件 `data: <json>\n\n`，结束 `data: [DONE]\n\n`。流式首包含 role assistant；内容/推理增量保持 OpenAI `choices[0].delta` 结构；工具调用完成在 finish 之前逐个发送 `delta.tool_calls[{index,id,type,function:{name,arguments}}]`；`include_usage` 时在 finish 后发 choices 为空且带 usage 的 chunk。
 
-LocalAI gRPC 复用 `internal/backend/backend.proto` 编译生成，实现 `Health`（Reply "OK"）、`Status`（TryLock 失败或队列非空为 BUSY，未加载 UNINITIALIZED，不健康 ERROR，否则 READY）、`LoadModel`（覆盖模型/上下文/线程等，系列匹配，重加载先释放旧模型）、`Free`、`Predict`、`PredictStream`（非最终 delta 作为 ChatDeltas 发送，最终 Reply 带 Token/PromptTokens 与最终 ChatDeltas）、`TokenizeString`、`Detokenize`。拒绝 grammar/media/logprobs/ignore_eos 及 isolated prompt cache（`PredictOptions` 中相关缓存字段）请求；错误映射 InvalidArgument/FailedPrecondition/ResourceExhausted 等。gRPC 最大接收消息为 `max_request_bytes`（0 时 8MiB）。单 worker 单模型常驻。
+LocalAI gRPC 复用 `internal/backend/backend.proto` 编译生成，实现 `Health`（Reply "OK"）、`Status`（TryLock 失败或队列非空为 BUSY，未加载 UNINITIALIZED，不健康 ERROR，否则 READY）、`LoadModel`（覆盖模型/上下文/线程等，系列匹配，重加载先释放旧模型）、`Free`、`Predict`、`PredictStream`（非最终 delta 作为 ChatDeltas 发送，最终 Reply 带 Token/PromptTokens 与最终 ChatDeltas）、`TokenizeString`、`Detokenize`。拒绝 grammar/media/logprobs/ignore_eos 及 isolated prompt cache（`PredictOptions` 中 `prompt_cache_all`/`prompt_cache_ro`/`prompt_cache_path`/`no_prompt_cache`/`prompt_cache_salt` 任一非默认即拒绝）请求；错误映射 InvalidArgument/FailedPrecondition/ResourceExhausted 等。gRPC 最大接收消息为 `max_request_bytes`（0 时 8MiB）。单 worker 单模型常驻。
+
+实现差异说明：上游 Go 的 `localai.go` 仅显式拒绝 grammar/Audios/Videos/logprobs/top_logprobs/ignore_eos，并未检查 prompt-cache 字段；Rust 版按任务对齐清单额外拒绝上述 prompt-cache 请求，这是唯一有意的协议扩展。其余差异限于 serde 与 encoding/json 的错误文案、字段顺序等非语义细节；托管 profile 锁由服务进程持有到引擎关闭，而非通过 fd 3 让引擎子进程继承，正常并发 wrapper 与锁互斥行为一致。
 
 ## 9. 测试与验收
 
