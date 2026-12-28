@@ -1,0 +1,42 @@
+[package]
+name = "polystrata-rs"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "polystrata-rs"
+path = "src/main.rs"
+
+[lib]
+name = "polystrata_rs"
+path = "src/lib.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "process", "io-util", "sync", "time", "signal", "macros", "net"] }
+axum = "0.8"
+tower-http = { version = "0.6", features = ["limit", "trace"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tonic = "0.14"
+tonic-prost = "0.14"
+prost = "0.14"
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+rustc-hash = "2"
+regex = "1"
+arc-swap = "1"
+sha2 = "0.10"
+base64 = "0.22"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[build-dependencies]
+tonic-build = "0.14"
+tonic-prost-build = "0.14"
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
