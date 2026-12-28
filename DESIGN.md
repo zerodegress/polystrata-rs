@@ -1,26 +1,61 @@
 # PolyStrata Rust 设计与对齐规范
 
-本文件记录对 `zerodegress/polystrata-go`（commit `724c2b428ff30a94410610ffa188c3dbffcf26d4`）的行为研读结果，以及 Rust 重写的模块边界。Go 源码与测试是唯一行为规范；任何协议、模板或二进制细节均取自该仓库。
+本文件记录 `polystrata-rs` 的整体架构、协议规范、二进制磁盘格式，以及与上游 [`zerodegress/polystrata-go`](https://github.com/zerodegress/polystrata-go)（commit `724c2b428ff30a94410610ffa188c3dbffcf26d4`）的行为对齐说明。上游 Go 源码与测试是核心行为基准；少量有意的扩展或实现差异均在第 8 节明确列出。
+
+## 目录
+
+1. [架构与模块](#1-架构与模块)
+2. [配置、CLI 与路径](#2-配置cli-与路径)
+3. [GGUF 与 BPE 边界](#3-gguf-与-bpe-边界)
+4. [引擎 stdin/stdout 行协议与可靠性](#4-引擎-stdinstdout-行协议与可靠性)
+5. [Vision 子进程](#5-vision-子进程)
+6. [优化状态目录与二进制格式](#6-优化状态目录与二进制格式)
+7. [工具调用与输出状态机](#7-工具调用与输出状态机)
+8. [HTTP 与 gRPC 协议](#8-http-与-grpc-协议)
+9. [测试与验证](#9-测试与验证)
 
 ## 1. 架构与模块
 
+```mermaid
+flowchart LR
+    HTTP["HTTP/SSE Client"] --> API["api.rs (axum)"]
+    GRPC["LocalAI Client"] --> LAI["localai.rs (tonic gRPC)"]
+    LAI --> API
+    API --> ADMIT["Admission Queue (cap 17)"]
+    ADMIT --> PREP["Prep Semaphore (cap 2)"]
+    PREP --> TOK["tokenizer.rs / gguf.rs / inkling.rs"]
+    PREP --> VIS["vision.rs (Vision Subprocess)"]
+    TOK --> ENG["engine.rs (Resident Driver Actor)"]
+    VIS --> ENG
+    ENG <-->|"stdin/stdout protocol"| POLY["strata-poly --serve"]
+    ENG --> TOOLS["tools.rs (Output & Tool FSM)"]
+    ENG --> METRICS["completion_metrics.rs (/stats)"]
+    ENG --> FREQ["token_frequency.rs / draft_vocab.rs"]
+    OPT["optimization.rs / profile_lock.rs"] -->|"sidecars & profile.lock"| ENG
+```
+
 | 模块 | 职责 | 对应 Go |
 |---|---|---|
+| `lib.rs` | crate 根导出、`#![forbid(unsafe_code)]` 与 `tonic` 生成的 `proto` 模块 | — |
+| `main.rs` | 单二进制入口、CLI 规范化、信号处理、HTTP/gRPC 分发、最多 3 次引擎异常重启 | `main.go` |
+| `runtime.rs` | 启动组装（优化准备、引擎拉起、API 构建、频次刷盘器与 `ProfileLease` 生命周期） | `main.go`, `localai.go` |
 | `config.rs` | CLI 配置、严格未知字段校验、路径解析、LocalAI `modelConfig` 选项映射 | `main.go`, `load_options.go` |
+| `error.rs` | 统一领域错误 `AppError`（队列满、不可用、卡死、prompt 超限、图像非法、取消等） | 各文件哨兵错误 |
+| `cancel.rs` | 基于 `tokio::sync::watch` 的协作式取消令牌与 `CancelOnDrop` 守卫 | `context.Context` |
 | `gguf.rs` | 手写流式 GGUF v3 metadata 读取器，128MiB 上限，连续 `Vec<u8>` 字符串 arena，跳过张量区 | `gguf.go` |
-| `tokenizer.rs` | GPT-2 byte-level BPE、无回溯 Qwen/Inkling 预分词、模板渲染、`decodeIDs`、UTF-8 校验 | `tokenizer.go` |
+| `tokenizer.rs` | GPT-2 byte-level BPE、无回溯 Qwen/Inkling 预分词、模板渲染、`decode_ids`、UTF-8 校验 | `tokenizer.go` |
 | `inkling.rs` | Inkling 模板与 Inkling 输出状态机辅助 | `inkling.go` |
 | `types.rs` | OpenAI 请求/响应、采样与惩罚默认值、`GEN`/`GENI` 命令编码、验证 | `api.go`, `core.go` |
 | `tools.rs` | Function Calling 校验、历史重排、工具模板、XML/JSON 调用解析、工具状态机 | `tools.go` |
 | `engine.rs` | 常驻引擎驱动 Actor、stdin/stdout 协议、STOP/宽限期/强杀/进度超时、准入与预约队列、stderr 环形日志 | `engine.go` |
 | `completion_metrics.rs` | `DONE` 字段与指标解析 | `completion_metrics.go` |
 | `vision.rs` | Vision encoder 子进程、120s 空闲回收、SVE1 校验与拼接 | `vision.go` |
-| `optimization.rs` | 状态目录解析、分片枚举、64KiB 三采样指纹、profile 锁、sidecar 导入/校验/原子写入 | `optimization.go`, `profile_lock_*.go` |
+| `optimization.rs` | 状态目录解析、分片枚举、64KiB 三采样指纹、sidecar 导入/校验/原子写入 | `optimization.go` |
+| `profile_lock.rs` | 基于 `File::try_lock` 的 `profile.lock` 独占租约 `ProfileLease` | `profile_lock_*.go` |
 | `draft_vocab.rs` | tokenizer 指纹、内嵌英文种子、CJK 扩展、base draft 缓存 | `draft_vocab.go` |
 | `token_frequency.rs` | adaptive 直方图读取/累计/30s 落盘/自适应 draft 构建 | `token_frequency.go` |
 | `api.rs` | axum 路由、SSE 增量与终态、流式/非流式推理、错误映射、准备信号量 | `api.go`, `core.go` |
 | `localai.rs` | tonic `Backend` 服务实现与 gRPC 状态/错误映射 | `localai.go`, `internal/backend/backend.proto` |
-| `main.rs` | 单二进制入口、信号、服务生命周期、最多 3 次引擎异常重启 | `main.go` |
 
 核心并发模型：请求先取得全局准入许可（容量固定 17 = 1 运行中 + 16 等待；`try_acquire` 满队即 429），随后最多 2 个请求并行做图像编码与分词。HTTP handler 只持有引擎事件的 `mpsc::Receiver` 与取消 Drop Guard；真正的引擎 I/O 由 `tokio::spawn` 的驱动 Actor 独占。Actor 串行写入 `GEN`/`GENI`、读取 stdout 事件、维护推理槽；客户端断开时 Actor 先发送 `STOP` 并回收 `DONE`/`ERR` 或 15s 宽限后强杀，再把终态事件发给 Receiver 并释放推理槽。SSE 响应体流持有同一取消 Guard，断开连接触发取消。
 
@@ -115,6 +150,24 @@ LocalAI gRPC 复用 `internal/backend/backend.proto` 编译生成，实现 `Heal
 
 实现差异说明：上游 Go 的 `localai.go` 仅显式拒绝 grammar/Audios/Videos/logprobs/top_logprobs/ignore_eos，并未检查 prompt-cache 字段；Rust 版按任务对齐清单额外拒绝上述 prompt-cache 请求，这是唯一有意的协议扩展。其余差异限于 serde 与 encoding/json 的错误文案、字段顺序等非语义细节；托管 profile 锁由服务进程持有到引擎关闭，而非通过 fd 3 让引擎子进程继承，正常并发 wrapper 与锁互斥行为一致。
 
-## 9. 测试与验收
+## 9. 测试与验证
 
-按五阶段执行，每阶段运行 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`。测试移植：Inkling 切分/模板/原生块、提示预算、工具历史与状态机边界、引擎可靠性（STOP 回收、进度超时、宽限强杀、准入 503/504/429）、HTTP 流与非流、优化导入/fingerprint/历史重排、采样与惩罚默认值、LocalAI Predict/PredictStream/Tokenize/Detokenize 及选项覆盖、指标与频次持久化。`POLYSTRATA_TEST_GGUF` 可选测试跳过，不影响默认通过。
+常规质量检查与测试命令：
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+测试套件组织如下：
+
+- **单元测试（`src/` 内联 `#[cfg(test)]`）**：token 行解析、`completion_metrics` 指标计算、图像解码、SVE1 记录校验与空闲超时回收。
+- **`tests/tokenizer_tests.rs`**：合成 GGUF 元数据读取、Arena 字符串、Qwen4/Inkling 切分与模板渲染、prompt 预算与取消、视觉行占位，以及受 `POLYSTRATA_TEST_GGUF` 门控的可选真实 GGUF 测试（未设置环境变量时跳过）。
+- **`tests/tools_tests.rs`**：工具 schema 与参数规范化、历史校验与重排、Qwen XML/JSON 与 Inkling 原生工具块解析、流式 UTF-8 与 stop 边界。
+- **`tests/vision_tests.rs`**：inline/data-URL 解码、SVE1 记录校验与拼接、vision 配置/错误响应、空闲超时与 `QUIT` 退出。
+- **`tests/config_optimization_tests.rs`**：配置路径解析、默认采样/惩罚规则、状态目录优先级、模型分片与指纹、sidecar 发现与原子导入、`profile.lock`、词频直方图与自适应 draft 构建。
+- **`tests/engine_reliability_tests.rs`**：引擎启动与 `--serve` 补齐、异常行/超长行/坏 token 处理、STOP 与 receiver 丢弃回收、进度超时、准入与队列语义、profile 锁与频次提交。
+- **`tests/api_tests.rs`**：`/health`、`/stats`、`/v1/models`、`/tokenize`、`/detokenize`、流式与非流式 `/v1/chat/completions`、取消恢复、请求体上限与 `429`/`400`/`504` 错误映射。
+- **`tests/grpc_tests.rs`**：LocalAI gRPC loopback 限制、`LoadModel`/`Free`、`Predict`/`PredictStream`、`TokenizeString`/`Detokenize`、选项映射与非法选项拒绝。
+- **`tests/cli_smoke.rs`**：编译产物端到端 CLI 冒烟测试（`-check-config` 与 HTTP 服务拉起）。
