@@ -300,3 +300,132 @@ fn binary_check_config_and_http_smoke() {
     let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
     assert!(!log_text.contains("panicked"), "{log_text}");
 }
+
+#[test]
+fn cli_go_flag_compatibility_and_sigterm_during_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("model.gguf");
+    std::fs::write(&model, gguf_fixture(&tokenizer_metadata())).unwrap();
+    let script = Path::new("tests/support/silent_engine.sh")
+        .canonicalize()
+        .unwrap();
+    let config = write_config(dir.path(), &model, &script);
+    let binary = env!("CARGO_BIN_EXE_polystrata-rs");
+
+    // Repeated -config (last wins).
+    let repeated = Command::new(binary)
+        .args([
+            "-config",
+            "does-not-exist.json",
+            "-config",
+            config.to_str().unwrap(),
+            "-check-config=true",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        repeated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repeated.stderr)
+    );
+
+    // -check-config=true -check-config=false => false (attempts to start instead of check-config).
+    let toggled = Command::new(binary)
+        .args([
+            "-config",
+            "does-not-exist.json",
+            "-check-config=true",
+            "-check-config=false",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(toggled.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&toggled.stderr).contains("does-not-exist.json"));
+
+    // Hyphen-prefixed flag value and positional terminator.
+    let hyphen_val = Command::new(binary)
+        .args(["-config", "-weird.json", "-check-config"])
+        .output()
+        .unwrap();
+    assert_eq!(hyphen_val.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&hyphen_val.stderr).contains("-weird.json"));
+
+    let pos = Command::new(binary)
+        .args([
+            "-config",
+            config.to_str().unwrap(),
+            "-check-config",
+            "--",
+            "-unknown",
+        ])
+        .output()
+        .unwrap();
+    assert!(pos.status.success());
+
+    // Triple dash, -hfoo, -V rejected with exit 2; -h prints to stderr with exit 0.
+    for bad in [
+        vec!["---check-config=true"],
+        vec!["-hfoo"],
+        vec!["-V"],
+        vec!["-check-config=TrUe"],
+    ] {
+        let out = Command::new(binary).args(&bad).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{bad:?}");
+    }
+    let help = Command::new(binary).args(["-h"]).output().unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    assert!(help.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&help.stderr).contains("Usage of"));
+
+    // SIGTERM during slow engine startup exits promptly (< 3s).
+    #[cfg(unix)]
+    {
+        let slow_cfg = dir.path().join("slow.json");
+        std::fs::write(
+            &slow_cfg,
+            serde_json::to_vec(&serde_json::json!({
+                "model_id": "test",
+                "listen": "127.0.0.1:0",
+                "startup_timeout_seconds": 30,
+                "data_dir": "-",
+                "tokenizer_gguf": model.to_string_lossy(),
+                "engine": {
+                    "executable": "bash",
+                    "args": [script.to_string_lossy()],
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut child = Command::new(binary)
+            .args(["-config", slow_cfg.to_str().unwrap()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let start = Instant::now();
+        let status = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let deadline = start + Duration::from_secs(3);
+        loop {
+            if let Some(exit) = child.try_wait().unwrap() {
+                assert!(
+                    exit.success(),
+                    "unexpected exit on startup SIGTERM: {exit:?}"
+                );
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("SIGTERM during startup hung");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+}

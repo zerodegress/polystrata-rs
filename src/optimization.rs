@@ -270,11 +270,15 @@ pub fn valid_profile(data: &[u8], layers: u32, experts: u32) -> bool {
         Err(_) => return false,
     };
     let mut seen = std::collections::HashSet::new();
-    for raw_line in text.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if line.len() >= 65536 {
+    for raw_line in text.as_bytes().split_inclusive(|&byte| byte == b'\n') {
+        if raw_line.len() > 65536 {
             return false;
         }
+        let line_bytes = raw_line.strip_suffix(b"\n").unwrap_or(raw_line);
+        let line_bytes = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
+        let Ok(line) = std::str::from_utf8(line_bytes) else {
+            return false;
+        };
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.is_empty() {
             continue;

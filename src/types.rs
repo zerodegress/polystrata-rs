@@ -17,7 +17,34 @@ pub fn decode_single<T: DeserializeOwned>(text: &str) -> Result<T, String> {
     })
 }
 
+pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+pub(crate) fn deserialize_raw_present<'de, D>(
+    deserializer: D,
+) -> Result<Option<Box<RawValue>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Box::<RawValue>::deserialize(deserializer).map(Some)
+}
+
 pub fn format_go_g(value: f64) -> String {
+    if value.is_infinite() {
+        return if value.is_sign_negative() {
+            "-Inf".to_string()
+        } else {
+            "+Inf".to_string()
+        };
+    }
+    if value.is_nan() {
+        return "NaN".to_string();
+    }
     if value == 0.0 {
         return if value.is_sign_negative() {
             "-0".to_string()
@@ -209,27 +236,31 @@ impl SamplingDefaults {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StreamOptions {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub include_usage: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FunctionCall {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub arguments: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolCall {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
-    #[serde(rename = "type", default)]
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub function: FunctionCall,
 }
 
@@ -240,22 +271,38 @@ fn is_false(value: &bool) -> bool {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolFunction {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub description: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_raw_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub parameters: Option<Box<RawValue>>,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "is_false"
+    )]
     pub strict: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolDefinition {
-    #[serde(rename = "type", default)]
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub function: ToolFunction,
 }
 
@@ -318,7 +365,7 @@ struct RawChatMessage {
     tool_calls: Option<Vec<ToolCall>>,
     #[serde(rename = "tool_call_id", default)]
     tool_call_id: Option<String>,
-    #[serde(default)]
+    #[serde(rename = "name", default)]
     _name: Option<String>,
 }
 
@@ -335,10 +382,14 @@ impl<'de> Deserialize<'de> for ChatMessage {
             if let Ok(text) = serde_json::from_str::<String>(raw_content.get()) {
                 content = text;
             } else {
-                let parsed: Vec<RawContentPart> = serde_json::from_str(raw_content.get())
-                    .map_err(|_| de::Error::custom("expected text content"))?;
+                let parsed: Vec<Option<RawContentPart>> =
+                    serde_json::from_str(raw_content.get())
+                        .map_err(|_| de::Error::custom("expected text content"))?;
                 let mut combined = String::new();
                 for part in parsed {
+                    let Some(part) = part else {
+                        return Err(de::Error::custom("invalid content part"));
+                    };
                     let kind = part.kind.unwrap_or_default();
                     match kind.as_str() {
                         "image_url" => match part.image_url {
@@ -406,9 +457,17 @@ pub struct ChatRequest {
     pub repeat_penalty: Option<f64>,
     #[serde(rename = "penalty_last_n", default)]
     pub last_n: Option<i64>,
-    #[serde(rename = "logit_bias", default)]
+    #[serde(
+        rename = "logit_bias",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub bias: BTreeMap<i64, f64>,
-    #[serde(rename = "tools", default)]
+    #[serde(
+        rename = "tools",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub tools: Vec<ToolDefinition>,
     #[serde(rename = "tool_choice", default)]
     pub tool_choice: Option<Box<RawValue>>,
@@ -416,11 +475,11 @@ pub struct ChatRequest {
     pub parallel_tools: Option<bool>,
     #[serde(skip)]
     pub policy: crate::tools::ToolPolicy,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub model: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub messages: Vec<ChatMessage>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub stream: bool,
     #[serde(rename = "max_tokens", default)]
     pub max_tokens: Option<i64>,
@@ -440,11 +499,19 @@ pub struct ChatRequest {
     pub stop: StopSequences,
     #[serde(default)]
     pub n: Option<i64>,
-    #[serde(rename = "reasoning_effort", default)]
+    #[serde(
+        rename = "reasoning_effort",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub effort: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub user: String,
-    #[serde(rename = "stream_options", default)]
+    #[serde(
+        rename = "stream_options",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub stream_options: StreamOptions,
     #[serde(skip)]
     pub picture_file: String,
@@ -471,7 +538,12 @@ impl ChatRequest {
         for message in &self.messages {
             match message.role.as_str() {
                 "user" | "system" | "developer" | "assistant" | "tool" => {}
-                other => return Err(format!("unsupported message role \"{other}\"")),
+                other => {
+                    return Err(format!(
+                        "unsupported message role {}",
+                        crate::tools::go_quote(other)
+                    ));
+                }
             }
             if !message.reasoning.is_empty() && message.role != "assistant" {
                 return Err("reasoning_content requires an assistant message".to_string());

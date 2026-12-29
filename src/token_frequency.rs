@@ -103,9 +103,9 @@ impl TokenFrequency {
             ticker.tick().await;
             loop {
                 tokio::select! {
-                    _ = ticker.tick() => frequency.flush(),
+                    _ = ticker.tick() => frequency.flush_async().await,
                     _ = &mut stop_rx => {
-                        frequency.flush();
+                        frequency.flush_async().await;
                         break;
                     }
                 }
@@ -191,6 +191,36 @@ impl TokenFrequency {
         self.types.clone()
     }
 
+    async fn flush_async(self: &Arc<Self>) {
+        let data = {
+            let mut state = self.lock_state();
+            if !state.dirty {
+                return;
+            }
+            let mut data = Vec::with_capacity(8 * state.counts.len());
+            for count in &state.counts {
+                data.extend_from_slice(&count.to_le_bytes());
+            }
+            state.dirty = false;
+            data
+        };
+        let path = self.path.clone();
+        let result =
+            tokio::task::spawn_blocking(move || write_optimization_file(&path, &data)).await;
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                eprintln!("save token frequency: {err}");
+                self.lock_state().dirty = true;
+            }
+            Err(err) => {
+                eprintln!("save token frequency: {err}");
+                self.lock_state().dirty = true;
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     fn flush(&self) {
         let data = {
             let mut state = self.lock_state();

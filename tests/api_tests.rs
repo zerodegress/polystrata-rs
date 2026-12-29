@@ -29,10 +29,12 @@ fn test_tokenizer() -> Arc<Tokenizer> {
         "hel",
         "lo",
         "hello",
+        "<tool_call>",
+        "</tool_call>",
     ] {
         tokens.push(token.to_string());
     }
-    types.extend([3, 3, 4, 4, 1, 1, 1, 1]);
+    types.extend([3, 3, 4, 4, 1, 1, 1, 1, 3, 3]);
     let merges: Vec<String> = ["h e", "he l", "l o", "hel lo"]
         .iter()
         .map(|value| value.to_string())
@@ -557,4 +559,263 @@ async fn queue_full_returns_429_before_parsing_body() {
 
     drop(first);
     drop(second);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn openai_name_and_explicit_null_fields() {
+    let engine = Engine::test_stub(512, 2);
+    let router = api_router(engine, config_for("m"));
+
+    let req: ChatRequest = decode_single(
+        r#"{"model":"m","messages":[{"role":"user","name":"alice","content":"hi"}],"stream":null,"stream_options":null,"tools":null,"logit_bias":null,"user":null,"reasoning_effort":null}"#,
+    )
+    .expect("name and explicit nulls should parse");
+    assert_eq!(req.messages[0].content, "hi");
+    assert!(!req.stream);
+    assert!(req.tools.is_empty());
+    assert!(req.bias.is_empty());
+
+    let bad_underscore: Result<ChatRequest, _> = decode_single(
+        r#"{"model":"m","messages":[{"role":"user","_name":"alice","content":"hi"}]}"#,
+    );
+    assert!(bad_underscore.is_err(), "_name must be rejected");
+
+    let null_tokenize = send(&router, post_json("/tokenize", "null")).await;
+    assert_eq!(null_tokenize.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(null_tokenize).await,
+        json!({"tokens": [], "count": 0})
+    );
+
+    let null_detokenize = send(&router, post_json("/detokenize", r#"{"tokens":[null]}"#)).await;
+    assert_eq!(null_detokenize.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(null_detokenize).await,
+        json!({"content": "\0"})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn body_limit_precedence_after_admit_and_405() {
+    let engine = Engine::test_stub(512, 1);
+    let mut config = config_for("m");
+    config.body_limit = 16;
+    let router = api_router(engine.clone(), config);
+    let oversized = format!(
+        "{{\"model\":\"m\",\"messages\":[{{\"role\":\"user\",\"content\":\"{}\"}}]}}",
+        "a".repeat(64)
+    );
+
+    let wrong_method = Request::builder()
+        .method("GET")
+        .uri("/v1/chat/completions")
+        .header(header::CONTENT_LENGTH, oversized.len())
+        .body(Body::from(oversized.clone()))
+        .unwrap();
+    assert_eq!(
+        send(&router, wrong_method).await.status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+
+    let held = engine.admit().expect("fill queue");
+    let full_resp = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_LENGTH, oversized.len())
+        .body(Body::from(oversized.clone()))
+        .unwrap();
+    assert_eq!(
+        send(&router, full_resp).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    drop(held);
+
+    engine.mark_unavailable();
+    let down_resp = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_LENGTH, oversized.len())
+        .body(Body::from(oversized))
+        .unwrap();
+    assert_eq!(
+        send(&router, down_resp).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streaming_output_errors_and_bad_token_502() {
+    // 1. Bad token protocol error returns 502 (not masked as 503).
+    let bad_script = format!(
+        "{}/tests/support/mock_bad_token.sh",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let bad_engine = Engine::start(
+        EngineConfig {
+            executable: bad_script,
+            args: Vec::new(),
+            dir: String::new(),
+            frequency: None,
+            profile_lease: None,
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("start bad token engine");
+    let router = api_router(bad_engine, config_for("m"));
+    let resp = send(
+        &router,
+        post_json("/v1/chat/completions", chat_body("m", 2, false)),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let value = response_json(resp).await;
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("invalid token event"),
+        "{value}"
+    );
+
+    // 2. Output accept error before first delta -> 502 JSON; after first delta -> SSE error event.
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("oob_engine.sh");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env bash
+printf 'READY 512 stop\n'
+while IFS= read -r line; do
+  case "$line" in
+    QUIT) exit 0 ;;
+    "GEN 1 "*)
+      printf 'T 999999\nDONE 1 5 1 1 stop\n'
+      ;;
+    "GEN 2 "*)
+      printf 'T 65\nT 999999\nDONE 2 5 1 1 stop\n'
+      ;;
+    "GEN 3 "*)
+      printf 'T 65\nT 66\nT 67\nDONE 3 5 1 1 length\n'
+      ;;
+    STOP) ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let freq_path = dir.path().join("freq.bin");
+    let frequency =
+        polystrata_rs::token_frequency::TokenFrequency::open(&freq_path, vec![0u32; 264])
+            .expect("frequency");
+    let engine = Engine::start(
+        EngineConfig {
+            executable: script.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            dir: String::new(),
+            frequency: Some(frequency.clone()),
+            profile_lease: None,
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("start oob engine");
+    let router = api_router(engine.clone(), config_for("m"));
+
+    let pre = send(
+        &router,
+        post_json("/v1/chat/completions", chat_body("m", 1, true)),
+    )
+    .await;
+    assert_eq!(pre.status(), StatusCode::BAD_GATEWAY);
+    let value = response_json(pre).await;
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("outside the vocabulary"),
+        "{value}"
+    );
+
+    let mid = send(
+        &router,
+        post_json("/v1/chat/completions", chat_body("m", 2, true)),
+    )
+    .await;
+    assert_eq!(mid.status(), StatusCode::OK);
+    let text = response_text(mid).await;
+    assert!(text.contains("\"content\":\"A\""), "{text}");
+    assert!(text.contains("\"error\""), "SSE error swallowed: {text}");
+    assert!(!text.contains("[DONE]"), "{text}");
+    // Frequency must NOT commit when output.accept() failed.
+    assert_eq!(frequency.counts_snapshot()[65], 0);
+
+    // 3. Stop sequence matching on DONE ... length reports finish_reason "stop"
+    // and does NOT count post-stop token 67 in frequency.
+    let stop_body =
+        r#"{"model":"m","messages":[{"role":"user","content":"Hi"}],"max_tokens":3,"stop":["B"]}"#;
+    let stopped = send(&router, post_json("/v1/chat/completions", stop_body)).await;
+    assert_eq!(stopped.status(), StatusCode::OK);
+    let value = response_json(stopped).await;
+    assert_eq!(value["choices"][0]["message"]["content"], "A");
+    assert_eq!(value["choices"][0]["finish_reason"], "stop");
+    assert_eq!(frequency.counts_snapshot()[65], 1);
+    assert_eq!(frequency.counts_snapshot()[66], 1);
+    assert_eq!(frequency.counts_snapshot()[67], 0);
+
+    engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_tool_calls_false_stops_immediately_without_trailing_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("single_tool_engine.sh");
+    let payload = "<tool_call>{\"name\":\"f\",\"arguments\":{}}</tool_call>TAIL<tool_call>{\"name\":\"f\",\"arguments\":{}}</tool_call>";
+    let token_lines: String = payload.bytes().map(|byte| format!("T {byte}\\n")).collect();
+    std::fs::write(
+        &script,
+        format!(
+            "#!/usr/bin/env bash\nprintf 'READY 2048 stop\\n'\nwhile IFS= read -r line; do\n  case \"$line\" in\n    QUIT) exit 0 ;;\n    \"GEN \"*) printf '{token_lines}DONE 10 5 1 1 length\\n' ;;\n    STOP) ;;\n  esac\ndone\n"
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let engine = Engine::start(
+        EngineConfig {
+            executable: script.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            dir: String::new(),
+            frequency: None,
+            profile_lease: None,
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("start single tool engine");
+    let router = api_router(engine.clone(), config_for("m"));
+    let body = r#"{"model":"m","messages":[{"role":"user","content":"call f"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{}}}}],"parallel_tool_calls":false,"max_tokens":10}"#;
+    let resp = send(&router, post_json("/v1/chat/completions", body)).await;
+    let status = resp.status();
+    let value = response_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let message = &value["choices"][0]["message"];
+    assert_eq!(message["content"], "", "{value}");
+    let tool_calls = message["tool_calls"].as_array().expect("tool_calls array");
+    assert_eq!(tool_calls.len(), 1, "{value}");
+    assert_eq!(tool_calls[0]["function"]["name"], "f", "{value}");
+    assert_eq!(
+        value["choices"][0]["finish_reason"], "tool_calls",
+        "{value}"
+    );
+    engine.close().await;
 }

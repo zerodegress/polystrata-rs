@@ -36,8 +36,8 @@ flowchart LR
 
 | 模块 | 职责 | 对应 Go |
 |---|---|---|
-| `lib.rs` | crate 根导出、`#![forbid(unsafe_code)]` 与 `tonic` 生成的 `proto` 模块 | — |
-| `main.rs` | 单二进制入口、CLI 规范化、信号处理、HTTP/gRPC 分发、最多 3 次引擎异常重启 | `main.go` |
+| `lib.rs` | crate 根导出、`#![deny(unsafe_code)]`（仅 `profile_lock.rs` 的 `pre_exec` 局部允许）与 `tonic` 生成的 `proto` 模块 | — |
+| `main.rs` | 单二进制入口、Go `flag` 兼容 CLI 解析、信号处理、带超时的 Hyper HTTP/1 服务与 gRPC 分发、最多 3 次引擎异常重启 | `main.go` |
 | `runtime.rs` | 启动组装（优化准备、引擎拉起、API 构建、频次刷盘器与 `ProfileLease` 生命周期） | `main.go`, `localai.go` |
 | `config.rs` | CLI 配置、严格未知字段校验、路径解析、LocalAI `modelConfig` 选项映射 | `main.go`, `load_options.go` |
 | `error.rs` | 统一领域错误 `AppError`（队列满、不可用、卡死、prompt 超限、图像非法、取消等） | 各文件哨兵错误 |
@@ -51,7 +51,7 @@ flowchart LR
 | `completion_metrics.rs` | `DONE` 字段与指标解析 | `completion_metrics.go` |
 | `vision.rs` | Vision encoder 子进程、120s 空闲回收、SVE1 校验与拼接 | `vision.go` |
 | `optimization.rs` | 状态目录解析、分片枚举、64KiB 三采样指纹、sidecar 导入/校验/原子写入 | `optimization.go` |
-| `profile_lock.rs` | 基于 `File::try_lock` 的 `profile.lock` 独占租约 `ProfileLease` | `profile_lock_*.go` |
+| `profile_lock.rs` | 基于 `File::try_lock` 与 `pre_exec` 继承 fd 的 `profile.lock` 独占租约 `ProfileLease`（非 Linux/macOS 拒绝托管 profile） | `profile_lock_*.go` |
 | `draft_vocab.rs` | tokenizer 指纹、内嵌英文种子、CJK 扩展、base draft 缓存 | `draft_vocab.go` |
 | `token_frequency.rs` | adaptive 直方图读取/累计/30s 落盘/自适应 draft 构建 | `token_frequency.go` |
 | `api.rs` | axum 路由、SSE 增量与终态、流式/非流式推理、错误映射、准备信号量 | `api.go`, `core.go` |
@@ -61,9 +61,9 @@ flowchart LR
 
 ## 2. 配置、CLI 与路径
 
-- CLI 接受 `-config`/`--config`（默认 `config.json`）、`-check-config`/`--check-config`、`-addr`/`--addr`。单横线长选项在解析前规范化为双横线。
-- 配置文件以 1MiB 为读取上限，严格解析单个 JSON 对象并拒绝未知字段。`model_id` 与 `engine.executable` 必填（LocalAI 模式可省略 `model_id`）。
-- `listen` 默认 `127.0.0.1:8080`，必须是带 loopback IP 的 `host:port`；gRPC `-addr` 同样必须是 loopback。
+- CLI 完全对齐 Go `flag.Parse()`：接受 `-config`/`--config`（默认 `config.json`）、`-check-config`/`--check-config`（严格 `strconv.ParseBool` 大小写，重复参数后者覆盖）、`-addr`/`--addr`，支持以 `-` 开头的值，遇 `--` 或位置参数停止解析，拒绝三横线及未知参数（exit 2），`-h`/`-help`/`--help` 输出至 stderr（exit 0）。
+- 配置文件以 1MiB 为读取上限，严格解析单个 JSON 对象并拒绝未知字段；显式 `null` 按 Go `encoding/json` 语义回退为零值。`model_id` 与 `engine.executable` 必填（LocalAI 模式可省略 `model_id`）。
+- `listen` 默认 `127.0.0.1:8080`，必须是带 loopback IP 的 `host:port`（支持 `[::ffff:127.0.0.1]`、`[127.0.0.1]`、空端口与命名端口，拒绝 scope ID 与端口括号）；gRPC `-addr` 复用同一校验与绑定逻辑。
 - 相对路径：`data_dir` 对配置文件目录解析；`engine.cwd` 对配置文件目录解析；`engine.executable` 含 `/` 或 `\` 时对 `engine.cwd` 解析，否则按 PATH 查找；`vision.mmproj` 对 `engine.cwd` 解析；`vision.executable` 含路径分隔符时对 `engine.cwd` 解析；`tokenizer_gguf` 对配置目录解析；否则扫描 `engine.args` 中最后一组 `--model PATH`，相对 `engine.cwd` 解析。
 - 数值校验：`max_tokens`/`max_request_bytes` 不得为负；`progress_timeout_seconds` ∈ [0, 86400]（0 表示默认 300s）；`startup_timeout_seconds` 0 时改为 1800，且必须 ∈ [1, 86400]。`max_tokens=0` 表示默认 65536；`max_request_bytes=0` 表示默认 8MiB。
 - `default_penalties` 仅接受 `repeat_penalty`/`frequency_penalty`/`penalty_last_n`，拒绝 `repeat_penalty == 0`，并按请求采样范围校验。`default_sampling` 接受八个基础字段及 `thinking`/`non_thinking` 子对象（子对象不可再嵌套）；顶层字段作为基础值，thinking 分支先套用再补齐顶层，非 thinking 分支同理。
@@ -146,9 +146,9 @@ flowchart LR
 
 HTTP 路由：`GET /health`（健康 `{"status":"ok","context_size":N}`，否则 503 `engine_unavailable`）、`GET /stats`（`{model,last_completion}`）、`GET /v1/models`（OpenAI list 单模型 `owned_by:local`）、`POST /v1/chat/completions`、`POST /tokenize`、`POST /detokenize`。错误体统一 `{"error":{"message":...,"type":...}}`。请求体按 `max_request_bytes`（0 时 8MiB）限制，超限映射 400。`Content-Type: application/json`；SSE 使用 `text/event-stream` + `Cache-Control: no-cache`，每个事件 `data: <json>\n\n`，结束 `data: [DONE]\n\n`。流式首包含 role assistant；内容/推理增量保持 OpenAI `choices[0].delta` 结构；工具调用完成在 finish 之前逐个发送 `delta.tool_calls[{index,id,type,function:{name,arguments}}]`；`include_usage` 时在 finish 后发 choices 为空且带 usage 的 chunk。
 
-LocalAI gRPC 复用 `internal/backend/backend.proto` 编译生成，实现 `Health`（Reply "OK"）、`Status`（TryLock 失败或队列非空为 BUSY，未加载 UNINITIALIZED，不健康 ERROR，否则 READY）、`LoadModel`（覆盖模型/上下文/线程等，系列匹配，重加载先释放旧模型）、`Free`、`Predict`、`PredictStream`（非最终 delta 作为 ChatDeltas 发送，最终 Reply 带 Token/PromptTokens 与最终 ChatDeltas）、`TokenizeString`、`Detokenize`。拒绝 grammar/media/logprobs/ignore_eos 及 isolated prompt cache（`PredictOptions` 中 `prompt_cache_all`/`prompt_cache_ro`/`prompt_cache_path`/`no_prompt_cache`/`prompt_cache_salt` 任一非默认即拒绝）请求；错误映射 InvalidArgument/FailedPrecondition/ResourceExhausted 等。gRPC 最大接收消息为 `max_request_bytes`（0 时 8MiB）。单 worker 单模型常驻。
+LocalAI gRPC 复用 `internal/backend/backend.proto` 编译生成，实现 `Health`（Reply "OK"）、`Status`（TryLock 失败或队列非空为 BUSY，未加载 UNINITIALIZED，不健康 ERROR，否则 READY）、`LoadModel`（覆盖模型/上下文/线程等，系列匹配，重加载先释放旧模型，取消时保留旧模型，启动超时映射 `DeadlineExceeded`）、`Free`、`Predict`、`PredictStream`（有界通道背压、流开启前校验错误、客户端断连立即取消、非最终 delta 作为 ChatDeltas 发送，最终 Reply 带 Token/PromptTokens 与最终 ChatDeltas）、`TokenizeString`、`Detokenize`。拒绝 grammar/media/logprobs/ignore_eos 请求；prompt-cache 字段与上游 Go 一致予以忽略。`tool_calls`/`tools`/`logit_bias` 采用兼容 Go 的宽松 JSON 解析（忽略多余字段、接受 `null`、大小写不敏感键匹配）。错误映射 `InvalidArgument`/`FailedPrecondition`/`ResourceExhausted`/`Cancelled`/`DeadlineExceeded` 等；未实现 RPC 返回 `method <RpcName> not implemented`。`SIGINT`/`SIGTERM` 立即停止监听并取消在途 RPC，随后释放引擎与刷盘。gRPC 最大接收消息为 `max_request_bytes`（0 时 8MiB）。单 worker 单模型常驻。
 
-实现差异说明：上游 Go 的 `localai.go` 仅显式拒绝 grammar/Audios/Videos/logprobs/top_logprobs/ignore_eos，并未检查 prompt-cache 字段；Rust 版按任务对齐清单额外拒绝上述 prompt-cache 请求，这是唯一有意的协议扩展。其余差异限于 serde 与 encoding/json 的错误文案、字段顺序等非语义细节；托管 profile 锁由服务进程持有到引擎关闭，而非通过 fd 3 让引擎子进程继承，正常并发 wrapper 与锁互斥行为一致。
+实现差异说明：与上游 Go 的核心协议、错误状态码、`profile.lock` 跨进程继承（子进程通过 `pre_exec` 清除 `FD_CLOEXEC` 继承打开文件描述符，防止服务进程异常崩溃后锁提前释放）、HTTP 超时（10s 读头 / 30s 读体 / 90s 空闲 / 10s SSE 写超时）及同步 token 确认握手（保证 `parallel_tool_calls: false`、stop 序列 `finish_reason` 与词频提交语义）均已对齐。剩余差异仅限于 serde 与 `encoding/json` 在错误文案、字段顺序、重复键/大小写敏感键及整值浮点 `.0` 输出上的非语义细节。
 
 ## 9. 测试与验证
 

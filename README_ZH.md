@@ -6,7 +6,7 @@
 
 ## 核心特性
 
-- **单二进制、`#![forbid(unsafe_code)]`**：除 `strata-poly` 引擎二进制（以及可选的视觉编码器）外无额外运行时依赖。
+- **单二进制、极小 `unsafe` 边界**：除 `strata-poly` 引擎二进制（以及可选的视觉编码器）外无额外运行时依赖。库 crate 使用 `#![deny(unsafe_code)]`（仅 `profile_lock.rs` 的 `pre_exec` 调用 `fcntl(F_SETFD, 0)` 将 `profile.lock` 继承给引擎子进程），二进制保持 `#![forbid(unsafe_code)]`。
 - **OpenAI 兼容 HTTP API**：支持 `/v1/models`、`/v1/chat/completions`（流式 SSE 与非流式）、`/tokenize`、`/detokenize`、`/health` 与 `/stats`。
 - **LocalAI gRPC 后端**：完整实现 `backend.proto` 的 `Backend` 服务（`Health`、`Status`、`LoadModel`、`Free`、`Predict`、`PredictStream`、`TokenizeString`、`Detokenize`）。
 - **原生 GGUF v3 与 BPE 分词器**：跳过张量区流式解析 GGUF 元数据，采用连续内存字符串 arena 与无回溯 GPT-2 字节级 BPE，支持以下模型家族：
@@ -215,7 +215,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 - **视觉控制**：`mmproj`、`vision`（`on`/`off`）
 - **引擎调优与透传**：`data-dir`、`inkling-small-card` / `small-card`、`engine-arg`（`--flag` 或 `--flag=value`，支持重复 `--shard=...`）、`basinkv`、`ple-direct`、`vram-pool`、`draft-head-q4`、`no-draft`、`stage-ring`、`context` / `context-size` / `max-context`、`threads`、`kv`、`ple-gguf`、`basinkv-index`、`basinkv-kv-quant`、`vram-reserve-mib`、`ram-experts-mib`、`window`、`draft-vocab-file`、`tail-skip`、`defer-rank`、`expert-profile`、`prompt-batch`、`stage-ahead`、`stage-mib`、`prompt-cache`
 
-对于不支持的 `PredictOptions`（`grammar`、`audios`、`videos`、`logprobs`、`top_logprobs`、`ignore_eos` 以及 prompt-cache 相关字段 `prompt_cache_all`、`prompt_cache_ro`、`prompt_cache_path`、`no_prompt_cache`、`prompt_cache_salt`），后端将返回 `InvalidArgument`。
+对于不支持的 `PredictOptions`（`grammar`、`audios`、`videos`、`logprobs`、`top_logprobs`、`ignore_eos`），后端将返回 `InvalidArgument`；prompt-cache 字段与上游 `polystrata-go` 保持一致予以忽略。
 
 ## 托管优化与自适应草稿词表
 

@@ -471,6 +471,12 @@ fn predict_request_rejects_unsupported_options() {
             ignore_eos: true,
             ..Default::default()
         },
+    ];
+    for options in unsupported {
+        let error = predict_request(&options, "m").expect_err("unsupported request");
+        assert_eq!(error, "unsupported grammar, media, logprobs or ignore_eos");
+    }
+    let prompt_cache_allowed = [
         proto::PredictOptions {
             prompt: "x".to_string(),
             prompt_cache_all: true,
@@ -497,10 +503,57 @@ fn predict_request_rejects_unsupported_options() {
             ..Default::default()
         },
     ];
-    for options in unsupported {
-        let error = predict_request(&options, "m").expect_err("unsupported request");
-        assert_eq!(error, "unsupported grammar, media, logprobs or ignore_eos");
+    for options in prompt_cache_allowed {
+        predict_request(&options, "m").expect("prompt cache options should be accepted like Go");
     }
+}
+
+#[test]
+fn predict_request_accepts_lenient_localai_json() {
+    let options = proto::PredictOptions {
+        messages: vec![
+            proto::Message {
+                role: "assistant".to_string(),
+                tool_calls: r#"[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"hi\"}","extra":true}}]"#.to_string(),
+                ..Default::default()
+            },
+            proto::Message {
+                role: "tool".to_string(),
+                tool_call_id: "call_1".to_string(),
+                content: "ok".to_string(),
+                tool_calls: "null".to_string(),
+                ..Default::default()
+            },
+        ],
+        tools: r#"[{"type":"function","extra":1,"function":{"name":"lookup","description":null,"strict":null,"parameters":null}}]"#.to_string(),
+        logit_bias: "null".to_string(),
+        ..Default::default()
+    };
+    let request = predict_request(&options, "m").expect("lenient localai json");
+    assert_eq!(request.messages[0].tool_calls.len(), 1);
+    assert_eq!(request.messages[0].tool_calls[0].id, "call_1");
+    assert!(request.messages[1].tool_calls.is_empty());
+    assert_eq!(request.tools.len(), 1);
+    assert_eq!(
+        request.tools[0]
+            .function
+            .parameters
+            .as_ref()
+            .map(|raw| raw.get()),
+        Some("null")
+    );
+    assert!(request.bias.is_empty());
+
+    let null_tools = proto::PredictOptions {
+        prompt: "hi".to_string(),
+        tools: "null".to_string(),
+        logit_bias: r#"{"1":2.5,"2":null}"#.to_string(),
+        ..Default::default()
+    };
+    let request = predict_request(&null_tools, "m").expect("null tools and bias value");
+    assert!(request.tools.is_empty());
+    assert_eq!(request.bias.get(&1), Some(&2.5));
+    assert_eq!(request.bias.get(&2), Some(&0.0));
 }
 
 #[tokio::test]
@@ -587,6 +640,31 @@ async fn localai_load_model_and_free() {
         status.state,
         proto::status_response::State::Uninitialized as i32
     );
+    let reloaded = client
+        .load_model(proto::ModelOptions {
+            model: "test".to_string(),
+            model_file: model_path.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .await
+        .expect("reload model after free")
+        .into_inner();
+    assert!(reloaded.success);
+    let reply = client
+        .predict(proto::PredictOptions {
+            tokens: 2,
+            messages: vec![proto::Message {
+                role: "user".to_string(),
+                content: "Say OK.".to_string(),
+                ..Default::default()
+            }],
+            model_identity: "test".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("predict after reload")
+        .into_inner();
+    assert_eq!(reply.message, b"OK");
     let rejected = client
         .load_model(proto::ModelOptions {
             model: "test".to_string(),
@@ -623,4 +701,126 @@ async fn serve_backend_requires_loopback() {
         .await
         .expect_err("ipv6 loopback");
     assert_ne!(error, "gRPC requires a loopback IP");
+    let error = polystrata_rs::localai::serve_backend(
+        "[::ffff:127.0.0.1]:0",
+        missing.to_str().expect("utf8"),
+    )
+    .await
+    .expect_err("ipv4-mapped loopback");
+    assert_ne!(error, "gRPC requires a loopback IP");
+}
+
+#[tokio::test]
+async fn load_model_timeout_and_predict_stream_pre_token_error_and_cancel() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let model_path = dir.path().join("model.gguf");
+    let metadata = tokenizer_metadata();
+    std::fs::write(&model_path, gguf_fixture(&metadata)).expect("write gguf");
+
+    // 1. LoadModel startup timeout returns DeadlineExceeded.
+    let silent = format!(
+        "{}/tests/support/silent_engine.sh",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let timeout_cfg_path = dir.path().join("timeout.json");
+    std::fs::write(
+        &timeout_cfg_path,
+        serde_json::to_vec(&serde_json::json!({
+            "model_id": "test",
+            "startup_timeout_seconds": 1,
+            "data_dir": "-",
+            "engine": { "executable": "bash", "args": [silent] },
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let timeout_cfg = config::read_config(timeout_cfg_path.to_str().unwrap(), true).unwrap();
+    let server = TestBackend::start(Backend::new(timeout_cfg)).await;
+    let mut client = server.client.clone();
+    let err = client
+        .load_model(proto::ModelOptions {
+            model: "test".to_string(),
+            model_file: model_path.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("startup timeout");
+    assert_eq!(err.code(), Code::DeadlineExceeded, "{err}");
+    server.stop().await;
+
+    // 2. PredictStream pre-token PromptTooLong returns InvalidArgument on open,
+    // and dropping a slow stream cancels generation and frees the lane.
+    let mock = format!(
+        "{}/tests/support/mock_engine.sh",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let cfg_path = dir.path().join("config.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_vec(&serde_json::json!({
+            "model_id": "test",
+            "startup_timeout_seconds": 5,
+            "progress_timeout_seconds": 5,
+            "data_dir": "-",
+            "engine": { "executable": "bash", "args": [mock] },
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg = config::read_config(cfg_path.to_str().unwrap(), true).unwrap();
+    let server = TestBackend::start(Backend::new(cfg)).await;
+    let mut client = server.client.clone();
+    client
+        .load_model(proto::ModelOptions {
+            model: "test".to_string(),
+            model_file: model_path.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .await
+        .expect("load model");
+    let too_long = client
+        .predict_stream(proto::PredictOptions {
+            prompt: "a".repeat(600),
+            tokens: 4,
+            model_identity: "test".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("prompt too long should fail before headers");
+    assert_eq!(too_long.code(), Code::InvalidArgument, "{too_long}");
+
+    let mut slow_stream = client
+        .predict_stream(proto::PredictOptions {
+            prompt: "hi".to_string(),
+            tokens: 5,
+            model_identity: "test".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("open slow stream")
+        .into_inner();
+    let first = slow_stream
+        .message()
+        .await
+        .expect("first frame")
+        .expect("reply");
+    assert_eq!(first.message, b"A");
+    drop(slow_stream);
+
+    // Follow-up request succeeds immediately once lane is recovered.
+    let recovered = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client.predict(proto::PredictOptions {
+            prompt: "hi".to_string(),
+            tokens: 2,
+            model_identity: "test".to_string(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect("recovery timeout")
+    .expect("recovery predict")
+    .into_inner();
+    assert_eq!(recovered.message, b"OK");
+    server.stop().await;
 }

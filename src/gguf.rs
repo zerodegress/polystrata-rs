@@ -33,10 +33,14 @@ impl ArenaStrings {
         self.ends.is_empty()
     }
 
-    pub fn get(&self, index: usize) -> &str {
+    pub fn get_bytes(&self, index: usize) -> &[u8] {
         let end = self.ends[index];
         let start = if index == 0 { 0 } else { self.ends[index - 1] };
-        std::str::from_utf8(&self.data[start..end]).unwrap_or("")
+        &self.data[start..end]
+    }
+
+    pub fn get(&self, index: usize) -> &str {
+        std::str::from_utf8(self.get_bytes(index)).unwrap_or("")
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &str> + '_ {

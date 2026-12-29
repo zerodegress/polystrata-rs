@@ -6,7 +6,7 @@ A single-binary Rust rewrite of [`polystrata-go`](https://github.com/zerodegress
 
 ## Features
 
-- **Single binary, `#![forbid(unsafe_code)]`**: Zero runtime dependencies beyond the `strata-poly` engine binary (and optional vision encoder).
+- **Single binary, minimal `unsafe`**: Zero runtime dependencies beyond the `strata-poly` engine binary (and optional vision encoder). The library uses `#![deny(unsafe_code)]` (only `fcntl(F_SETFD, 0)` in `profile_lock.rs` `pre_exec` inherits `profile.lock` into the engine child); the binary stays `#![forbid(unsafe_code)]`.
 - **OpenAI-compatible HTTP API**: Supports `/v1/models`, `/v1/chat/completions` (streaming SSE and non-streaming), `/tokenize`, `/detokenize`, `/health`, and `/stats`.
 - **LocalAI gRPC backend**: Implements the `backend.proto` `Backend` service (`Health`, `Status`, `LoadModel`, `Free`, `Predict`, `PredictStream`, `TokenizeString`, `Detokenize`).
 - **Native GGUF v3 & BPE tokenizer**: Streams GGUF metadata (skipping tensor data) with a contiguous string arena and non-backtracking GPT-2 byte-level BPE for supported model families:
@@ -215,7 +215,7 @@ Common `ModelOptions.Options` entries (`key:value` or `key=value`):
 - **Vision**: `mmproj`, `vision` (`on`/`off`)
 - **Engine tuning & pass-through**: `data-dir`, `inkling-small-card` / `small-card`, `engine-arg` (`--flag` or `--flag=value`, including repeated `--shard=...`), `basinkv`, `ple-direct`, `vram-pool`, `draft-head-q4`, `no-draft`, `stage-ring`, `context` / `context-size` / `max-context`, `threads`, `kv`, `ple-gguf`, `basinkv-index`, `basinkv-kv-quant`, `vram-reserve-mib`, `ram-experts-mib`, `window`, `draft-vocab-file`, `tail-skip`, `defer-rank`, `expert-profile`, `prompt-batch`, `stage-ahead`, `stage-mib`, `prompt-cache`
 
-Unsupported `PredictOptions` (`grammar`, `audios`, `videos`, `logprobs`, `top_logprobs`, `ignore_eos`, and prompt-cache flags `prompt_cache_all`, `prompt_cache_ro`, `prompt_cache_path`, `no_prompt_cache`, `prompt_cache_salt`) are explicitly rejected with `InvalidArgument`.
+Unsupported `PredictOptions` (`grammar`, `audios`, `videos`, `logprobs`, `top_logprobs`, `ignore_eos`) are explicitly rejected with `InvalidArgument`; prompt-cache fields are ignored to match `polystrata-go`.
 
 ## Managed Optimization & Adaptive Draft Vocab
 

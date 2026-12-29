@@ -766,3 +766,32 @@ async fn close_releases_profile_lease_and_frequency_references() {
     .await
     .unwrap();
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn profile_lock_inherited_by_child_after_parent_drop() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let lease_path = dir.path().join("profile.lock");
+        let lease = Arc::new(lock_profile(&lease_path).expect("first lease"));
+        let cfg = EngineConfig {
+            executable: support("mock_engine.sh"),
+            args: vec!["--native-test-arg".to_string()],
+            dir: String::new(),
+            frequency: None,
+            profile_lease: Some(lease.clone()),
+        };
+        let engine = Engine::start(cfg, Duration::from_secs(5)).await.unwrap();
+        // Drop both the Arc and EngineConfig; only the child process holds the inherited fd now.
+        drop(lease);
+        assert!(
+            lock_profile(&lease_path).is_err(),
+            "child process must retain flock after parent drops lease"
+        );
+        engine.close().await;
+        let second = lock_profile(&lease_path).expect("lease released when child exited");
+        drop(second);
+    })
+    .await
+    .unwrap();
+}

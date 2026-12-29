@@ -762,3 +762,55 @@ fn test_canonical_arguments_and_validation() {
         assert_eq!(validate_tools(&mut req).expect_err(body), message, "{body}");
     }
 }
+
+#[test]
+fn parameters_null_rendering_and_non_string_json_name() {
+    let tok = base_tokenizer(&[(TOOL_OPEN, 3), (TOOL_CLOSE, 3)], false);
+    let mut with_null: ChatRequest = serde_json::from_str(
+        r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":null}}]}"#,
+    )
+    .expect("parse null parameters");
+    with_null.validate("m").expect("validate null parameters");
+    let qwen_null = render_prompt(&tok, &mut with_null);
+    assert!(qwen_null.contains(r#","parameters":null"#), "{qwen_null}");
+
+    let inkling_null_out = std::cell::RefCell::new(String::new());
+    polystrata_rs::inkling::inkling_prompt(
+        &with_null,
+        |t| inkling_null_out.borrow_mut().push_str(t),
+        |c| inkling_null_out.borrow_mut().push_str(c),
+        |_| {},
+    )
+    .expect("inkling null prompt");
+    let inkling_null_out = inkling_null_out.into_inner();
+    assert!(
+        inkling_null_out.contains(r#""parameters":null"#),
+        "{inkling_null_out}"
+    );
+
+    let mut omitted: ChatRequest = serde_json::from_str(
+        r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}]}"#,
+    )
+    .expect("parse omitted parameters");
+    omitted.validate("m").expect("validate omitted parameters");
+    let qwen_omitted = render_prompt(&tok, &mut omitted);
+    assert!(!qwen_omitted.contains("parameters"), "{qwen_omitted}");
+
+    let inkling_omitted_out = std::cell::RefCell::new(String::new());
+    polystrata_rs::inkling::inkling_prompt(
+        &omitted,
+        |t| inkling_omitted_out.borrow_mut().push_str(t),
+        |c| inkling_omitted_out.borrow_mut().push_str(c),
+        |_| {},
+    )
+    .expect("inkling omitted prompt");
+    let inkling_omitted_out = inkling_omitted_out.into_inner();
+    assert!(
+        inkling_omitted_out.contains(r#""parameters":{}"#),
+        "{inkling_omitted_out}"
+    );
+
+    let allowed = BTreeMap::from([("f".to_string(), ToolSchema::default())]);
+    let err = parse_call(r#"{"name":123,"arguments":{}}"#, &allowed).unwrap_err();
+    assert_eq!(err.to_string(), "model returned a malformed tool call");
+}

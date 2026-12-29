@@ -13,9 +13,13 @@ fn hash_u32(hasher: &mut Sha256, value: u32) {
     hasher.update(value.to_le_bytes());
 }
 
-fn hash_string(hasher: &mut Sha256, value: &str) {
+fn hash_bytes(hasher: &mut Sha256, value: &[u8]) {
     hash_u32(hasher, value.len() as u32);
-    hasher.update(value.as_bytes());
+    hasher.update(value);
+}
+
+fn hash_string(hasher: &mut Sha256, value: &str) {
+    hash_bytes(hasher, value.as_bytes());
 }
 
 pub fn tokenizer_fingerprint(metadata: &TokenizerMetadata) -> String {
@@ -27,11 +31,11 @@ pub fn tokenizer_fingerprint(metadata: &TokenizerMetadata) -> String {
 
     hash_u32(&mut hasher, metadata.tokens.len() as u32);
     for index in 0..metadata.tokens.len() {
-        hash_string(&mut hasher, metadata.tokens.get(index));
+        hash_bytes(&mut hasher, metadata.tokens.get_bytes(index));
     }
     hash_u32(&mut hasher, metadata.merges.len() as u32);
     for index in 0..metadata.merges.len() {
-        hash_string(&mut hasher, metadata.merges.get(index));
+        hash_bytes(&mut hasher, metadata.merges.get_bytes(index));
     }
     hash_u32(&mut hasher, metadata.types.len() as u32);
     for kind in &metadata.types {

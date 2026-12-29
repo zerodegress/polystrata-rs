@@ -81,7 +81,7 @@ pub struct Tokenizer {
     eos: usize,
     max_piece_bytes: usize,
     controls: ControlIds,
-    names: Vec<String>,
+    names: Vec<Vec<u8>>,
 }
 
 fn unmap_into(dst: &mut Vec<u8>, text: &str, inverse: &FxHashMap<char, u8>) -> bool {
@@ -142,14 +142,19 @@ impl Tokenizer {
         let mut pieces = vec![Vec::new(); token_count];
         let mut plain: FxHashMap<Vec<u8>, usize> = FxHashMap::default();
         let mut control = vec![false; token_count];
+        let mut names = vec![Vec::new(); token_count];
         let mut max_piece_bytes = 0usize;
         for id in 0..token_count {
-            let token = metadata.tokens.get(id);
             if metadata.types[id] == 3 || metadata.types[id] == 4 {
-                special.insert(token.to_string(), id);
+                let raw_bytes = metadata.tokens.get_bytes(id);
+                names[id] = raw_bytes.to_vec();
+                if let Ok(token) = std::str::from_utf8(raw_bytes) {
+                    special.insert(token.to_string(), id);
+                }
                 control[id] = true;
                 continue;
             }
+            let token = metadata.tokens.get(id);
             let mut raw = Vec::new();
             if !unmap_into(&mut raw, token, &inverse) || raw.is_empty() {
                 continue;
@@ -223,12 +228,6 @@ impl Tokenizer {
             tool_open: control_id("<tool_call>"),
             tool_close: control_id("</tool_call>"),
         };
-        let mut names = vec![String::new(); token_count];
-        for (name, id) in &special {
-            if *id < names.len() {
-                names[*id] = name.clone();
-            }
-        }
         Ok(Self {
             inkling,
             plain,
@@ -275,7 +274,9 @@ impl Tokenizer {
 
     pub fn control_name(&self, id: usize) -> Option<&str> {
         if self.is_control(id) {
-            self.names.get(id).map(String::as_str)
+            self.names
+                .get(id)
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
         } else {
             None
         }
@@ -294,6 +295,7 @@ impl Tokenizer {
     ) -> Result<(), AppError> {
         if s.is_empty() {
             return if cancel() {
+                out.clear();
                 Err(AppError::Canceled)
             } else {
                 Ok(())
@@ -416,7 +418,7 @@ impl Tokenizer {
             }
             let index = id as usize;
             if self.control[index] {
-                bytes.extend_from_slice(self.names[index].as_bytes());
+                bytes.extend_from_slice(&self.names[index]);
             } else {
                 bytes.extend_from_slice(&self.pieces[index]);
             }

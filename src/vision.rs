@@ -6,16 +6,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::alphabet::STANDARD as BASE64_ALPHABET;
+use base64::engine::general_purpose::GeneralPurpose;
+use base64::engine::GeneralPurposeConfig;
 use base64::Engine;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
+use crate::cancel::Cancellation;
 use crate::config::VisionConfig;
 use crate::error::AppError;
 use crate::types::ChatRequest;
+
+const BASE64_GO_STANDARD: GeneralPurpose = GeneralPurpose::new(
+    &BASE64_ALPHABET,
+    GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+);
 
 #[derive(Debug, Default)]
 pub struct VisionCleanup {
@@ -32,13 +40,15 @@ impl Drop for VisionCleanup {
 
 struct VisionInner {
     cfg: VisionConfig,
-    timeout: Duration,
+    timeout_ns: AtomicU64,
     idle_timeout_ns: AtomicU64,
     mu: AsyncMutex<State>,
 }
 
 struct State {
     closed: bool,
+    dirty: bool,
+    idle_gen: u64,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     stdout: Option<BufReader<ChildStdout>>,
@@ -49,6 +59,8 @@ impl State {
     fn new() -> Self {
         Self {
             closed: false,
+            dirty: false,
+            idle_gen: 0,
             child: None,
             stdin: None,
             stdout: None,
@@ -71,11 +83,22 @@ impl VisionEncoder {
         Self {
             inner: Arc::new(VisionInner {
                 cfg,
-                timeout,
+                timeout_ns: AtomicU64::new(duration_ns(timeout)),
                 idle_timeout_ns: AtomicU64::new(duration_ns(Duration::from_secs(120))),
                 mu: AsyncMutex::new(State::new()),
             }),
         }
+    }
+
+    pub fn set_timeout(&self, duration: Duration) {
+        let timeout = if duration.is_zero() {
+            crate::engine::DEFAULT_PROGRESS_TIMEOUT
+        } else {
+            duration
+        };
+        self.inner
+            .timeout_ns
+            .store(duration_ns(timeout), Ordering::SeqCst);
     }
 
     pub fn set_idle_timeout(&self, duration: Duration) {
@@ -88,6 +111,19 @@ impl VisionEncoder {
         &self,
         request: &mut ChatRequest,
         limit: isize,
+    ) -> Result<VisionCleanup, AppError> {
+        let cancel = Cancellation::new();
+        let shutdown = Cancellation::new();
+        self.encode_images_with_cancel(request, limit, &cancel, &shutdown)
+            .await
+    }
+
+    pub async fn encode_images_with_cancel(
+        &self,
+        request: &mut ChatRequest,
+        limit: isize,
+        cancel: &Cancellation,
+        shutdown: &Cancellation,
     ) -> Result<VisionCleanup, AppError> {
         let mut images = Vec::new();
         for (message_index, message) in request.messages.iter().enumerate() {
@@ -123,13 +159,24 @@ impl VisionEncoder {
         let cleanup = VisionCleanup {
             path: Some(dir.clone()),
         };
-        let mut state = self.inner.mu.lock().await;
-        if state.closed {
+        let mut state = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return Err(AppError::unavailable()),
+            _ = cancel.cancelled() => return Err(AppError::Canceled),
+            guard = self.inner.mu.lock() => guard,
+        };
+        if state.closed || shutdown.is_cancelled() {
             return Err(AppError::unavailable());
+        }
+        if cancel.is_cancelled() {
+            return Err(AppError::Canceled);
+        }
+        if state.dirty {
+            self.inner.stop_locked(&mut state).await;
         }
         let result = self
             .inner
-            .encode_all(&mut state, request, &images, &dir, limit)
+            .encode_all(&mut state, request, &images, &dir, limit, cancel, shutdown)
             .await;
         self.inner.reset_idle_locked(&mut state);
         result?;
@@ -144,7 +191,13 @@ impl VisionEncoder {
 }
 
 impl VisionInner {
+    fn timeout(&self) -> Duration {
+        duration_from_ns(self.timeout_ns.load(Ordering::SeqCst))
+    }
+
     fn reset_idle_locked(self: &Arc<Self>, state: &mut State) {
+        state.idle_gen = state.idle_gen.wrapping_add(1);
+        let expected_gen = state.idle_gen;
         if let Some(task) = state.idle_task.take() {
             task.abort();
         }
@@ -157,12 +210,17 @@ impl VisionInner {
             tokio::time::sleep(idle).await;
             if let Some(inner) = weak.upgrade() {
                 let mut state = inner.mu.lock().await;
-                inner.stop_locked(&mut state).await;
+                if state.idle_gen != expected_gen {
+                    return;
+                }
+                state.idle_task = None;
+                inner.stop_process_locked(&mut state).await;
             }
         });
         state.idle_task = Some(task);
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn encode_all(
         self: &Arc<Self>,
         state: &mut State,
@@ -170,6 +228,8 @@ impl VisionInner {
         images: &[(usize, usize)],
         dir: &Path,
         mut limit: isize,
+        cancel: &Cancellation,
+        shutdown: &Cancellation,
     ) -> Result<(), AppError> {
         let mut records = Vec::with_capacity(images.len());
         let mut row_counts = Vec::with_capacity(images.len());
@@ -181,7 +241,9 @@ impl VisionInner {
             let image_path = dir.join(format!("image{index}"));
             write_private(&image_path, &data).map_err(AppError::from)?;
             let record_path = dir.join(format!("record{index}"));
-            let line = self.encode_one(state, &image_path, &record_path).await?;
+            let line = self
+                .encode_one(state, &image_path, &record_path, cancel, shutdown)
+                .await?;
             if line.starts_with("ERR ") {
                 return Err(AppError::image_input(truncate_text(&line, 512)));
             }
@@ -211,9 +273,20 @@ impl VisionInner {
         Ok(())
     }
 
-    async fn start(&self, state: &mut State) -> Result<(), AppError> {
+    async fn start(
+        &self,
+        state: &mut State,
+        cancel: &Cancellation,
+        shutdown: &Cancellation,
+    ) -> Result<(), AppError> {
         if state.child.is_some() {
             return Ok(());
+        }
+        if shutdown.is_cancelled() {
+            return Err(AppError::unavailable());
+        }
+        if cancel.is_cancelled() {
+            return Err(AppError::Canceled);
         }
         let mut args = vec!["--mmproj".to_string(), self.cfg.mmproj.clone()];
         args.extend(self.cfg.args.iter().cloned());
@@ -262,19 +335,43 @@ impl VisionInner {
         });
         let mut reader = BufReader::new(stdout);
         let mut buffer = Vec::new();
-        let read_result =
-            tokio::time::timeout(self.timeout, reader.read_until(b'\n', &mut buffer)).await;
-        match read_result {
-            Err(_) => {
+        let timeout = self.timeout();
+        enum StartWait {
+            Shutdown,
+            Canceled,
+            Timeout,
+            Read(std::io::Result<usize>),
+        }
+        let outcome = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => StartWait::Shutdown,
+            _ = cancel.cancelled() => StartWait::Canceled,
+            _ = tokio::time::sleep(timeout) => StartWait::Timeout,
+            read = reader.read_until(b'\n', &mut buffer) => StartWait::Read(read),
+        };
+        match outcome {
+            StartWait::Shutdown => {
+                kill_and_wait(&mut child).await;
+                finish_stderr(stderr_task).await;
+                drop(stdin);
+                Err(AppError::unavailable())
+            }
+            StartWait::Canceled => {
+                kill_and_wait(&mut child).await;
+                finish_stderr(stderr_task).await;
+                drop(stdin);
+                Err(AppError::Canceled)
+            }
+            StartWait::Timeout => {
                 kill_and_wait(&mut child).await;
                 finish_stderr(stderr_task).await;
                 drop(stdin);
                 Err(AppError::other("vision encoder timed out before READY"))
             }
-            Ok(Err(error)) => {
-                kill_and_wait(&mut child).await;
-                finish_stderr(stderr_task).await;
+            StartWait::Read(Err(error)) => {
                 drop(stdin);
+                wait_or_kill(&mut child).await;
+                finish_stderr(stderr_task).await;
                 let collected = stderr_buffer
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
@@ -285,10 +382,10 @@ impl VisionInner {
                     truncate_text(&text, 512)
                 )))
             }
-            Ok(Ok(0)) | Ok(Ok(_)) if buffer.last() != Some(&b'\n') => {
-                kill_and_wait(&mut child).await;
-                finish_stderr(stderr_task).await;
+            StartWait::Read(Ok(0)) | StartWait::Read(Ok(_)) if buffer.last() != Some(&b'\n') => {
                 drop(stdin);
+                wait_or_kill(&mut child).await;
+                finish_stderr(stderr_task).await;
                 let collected = stderr_buffer
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
@@ -299,7 +396,7 @@ impl VisionInner {
                     truncate_text(&text, 512)
                 )))
             }
-            Ok(Ok(_)) => {
+            StartWait::Read(Ok(_)) => {
                 let line = String::from_utf8_lossy(&buffer).into_owned();
                 if !line.starts_with("READY ") {
                     kill_and_wait(&mut child).await;
@@ -313,6 +410,7 @@ impl VisionInner {
                 state.child = Some(child);
                 state.stdin = Some(stdin);
                 state.stdout = Some(reader);
+                state.dirty = false;
                 drop(stderr_task);
                 Ok(())
             }
@@ -324,68 +422,114 @@ impl VisionInner {
         state: &mut State,
         image_path: &Path,
         record_path: &Path,
+        cancel: &Cancellation,
+        shutdown: &Cancellation,
     ) -> Result<String, AppError> {
         if state.child.is_none() {
-            self.start(state).await?;
+            self.start(state, cancel, shutdown).await?;
         }
         let command = format!(
             "ENC {} {}\n",
             image_path.to_string_lossy(),
             record_path.to_string_lossy()
         );
-        if self.write_enc(state, command.as_bytes()).await.is_err() {
+        state.dirty = true;
+        if let Err(err) = self
+            .write_enc_cancellable(state, command.as_bytes(), cancel, shutdown)
+            .await
+        {
             self.stop_locked(state).await;
-            self.start(state).await?;
-            if let Err(error) = self.write_enc(state, command.as_bytes()).await {
+            if err.is_canceled() || err.is_unavailable() {
+                return Err(err);
+            }
+            self.start(state, cancel, shutdown).await?;
+            state.dirty = true;
+            if let Err(error) = self
+                .write_enc_cancellable(state, command.as_bytes(), cancel, shutdown)
+                .await
+            {
                 self.stop_locked(state).await;
-                return Err(AppError::other(error.to_string()));
+                return Err(error);
             }
         }
         let mut buffer = Vec::new();
-        let read_result = {
+        let timeout = self.timeout();
+        enum ReadWait {
+            Shutdown,
+            Canceled,
+            Timeout,
+            Read(std::io::Result<usize>),
+        }
+        let outcome = {
             let Some(reader) = state.stdout.as_mut() else {
+                self.stop_locked(state).await;
                 return Err(AppError::other("vision encoder: stdout unavailable"));
             };
-            tokio::time::timeout(self.timeout, reader.read_until(b'\n', &mut buffer)).await
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => ReadWait::Shutdown,
+                _ = cancel.cancelled() => ReadWait::Canceled,
+                _ = tokio::time::sleep(timeout) => ReadWait::Timeout,
+                read = reader.read_until(b'\n', &mut buffer) => ReadWait::Read(read),
+            }
         };
-        match read_result {
-            Err(_) => {
+        match outcome {
+            ReadWait::Shutdown => {
+                self.stop_locked(state).await;
+                Err(AppError::unavailable())
+            }
+            ReadWait::Canceled => {
+                self.stop_locked(state).await;
+                Err(AppError::Canceled)
+            }
+            ReadWait::Timeout => {
                 self.stop_locked(state).await;
                 Err(AppError::other("vision encoder timed out"))
             }
-            Ok(Err(error)) => {
+            ReadWait::Read(Err(error)) => {
                 self.stop_locked(state).await;
                 Err(AppError::other(format!("vision encoder: {error}")))
             }
-            Ok(Ok(0)) => {
+            ReadWait::Read(Ok(0)) => {
                 self.stop_locked(state).await;
                 Err(AppError::other("vision encoder: EOF"))
             }
-            Ok(Ok(_)) => {
+            ReadWait::Read(Ok(_)) => {
                 if buffer.last() != Some(&b'\n') {
                     self.stop_locked(state).await;
                     return Err(AppError::other("vision encoder: EOF"));
                 }
+                state.dirty = false;
                 Ok(String::from_utf8_lossy(&buffer).trim().to_string())
             }
         }
     }
 
-    async fn write_enc(&self, state: &mut State, bytes: &[u8]) -> std::io::Result<()> {
+    async fn write_enc_cancellable(
+        &self,
+        state: &mut State,
+        bytes: &[u8],
+        cancel: &Cancellation,
+        shutdown: &Cancellation,
+    ) -> Result<(), AppError> {
         let Some(stdin) = state.stdin.as_mut() else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "vision encoder stdin is closed",
-            ));
+            return Err(AppError::other("vision encoder stdin is closed"));
         };
-        stdin.write_all(bytes).await?;
-        stdin.flush().await
+        let timeout = self.timeout();
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => Err(AppError::unavailable()),
+            _ = cancel.cancelled() => Err(AppError::Canceled),
+            _ = tokio::time::sleep(timeout) => Err(AppError::other("vision encoder timed out")),
+            result = async {
+                stdin.write_all(bytes).await?;
+                stdin.flush().await
+            } => result.map_err(|error| AppError::other(error.to_string())),
+        }
     }
 
-    async fn stop_locked(&self, state: &mut State) {
-        if let Some(task) = state.idle_task.take() {
-            task.abort();
-        }
+    async fn stop_process_locked(&self, state: &mut State) {
+        state.dirty = false;
         let Some(mut child) = state.child.take() else {
             state.stdin = None;
             state.stdout = None;
@@ -403,6 +547,14 @@ impl VisionInner {
             let _ = child.start_kill();
             let _ = child.wait().await;
         }
+    }
+
+    async fn stop_locked(&self, state: &mut State) {
+        state.idle_gen = state.idle_gen.wrapping_add(1);
+        if let Some(task) = state.idle_task.take() {
+            task.abort();
+        }
+        self.stop_process_locked(state).await;
     }
 }
 
@@ -423,7 +575,7 @@ pub fn image_bytes(source: &str) -> Result<Vec<u8>, AppError> {
         .chars()
         .filter(|character| *character != '\r' && *character != '\n')
         .collect();
-    match BASE64_STANDARD.decode(cleaned.as_bytes()) {
+    match BASE64_GO_STANDARD.decode(cleaned.as_bytes()) {
         Ok(bytes) if !bytes.is_empty() => Ok(bytes),
         _ => Err(AppError::image_input("expected an inline base64 image")),
     }
@@ -566,6 +718,15 @@ async fn kill_and_wait(child: &mut Child) {
     }
 }
 
+async fn wait_or_kill(child: &mut Child) {
+    if tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .is_err()
+    {
+        kill_and_wait(child).await;
+    }
+}
+
 async fn finish_stderr(mut task: JoinHandle<()>) {
     if tokio::time::timeout(Duration::from_secs(1), &mut task)
         .await
@@ -698,7 +859,7 @@ mod tests {
         };
         let encoder = VisionEncoder::new(cfg, Duration::from_secs(5));
         encoder.set_idle_timeout(Duration::from_millis(120));
-        let source = BASE64_STANDARD.encode(b"picture");
+        let source = BASE64_GO_STANDARD.encode(b"picture");
         let mut request = ChatRequest {
             messages: vec![ChatMessage {
                 role: "user".to_string(),

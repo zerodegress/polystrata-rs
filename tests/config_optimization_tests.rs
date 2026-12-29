@@ -1498,3 +1498,66 @@ async fn token_frequency_flushes_on_stop_and_reloads() {
     fs::write(&oversized, oversized_data).unwrap();
     assert!(TokenFrequency::open(&oversized, types).is_none());
 }
+
+#[test]
+fn config_null_fields_loopback_edge_cases_and_raw_fingerprint() {
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("nulls.json");
+    fs::write(
+        &cfg_path,
+        r#"{
+            "model_id": "m",
+            "listen": null,
+            "data_dir": null,
+            "tokenizer_gguf": "tok.gguf",
+            "max_tokens": null,
+            "max_request_bytes": null,
+            "adaptive_vocab": null,
+            "progress_timeout_seconds": null,
+            "startup_timeout_seconds": null,
+            "vision": null,
+            "engine": {"executable": "eng", "args": null, "cwd": null}
+        }"#,
+    )
+    .unwrap();
+    let cfg = load_config(cfg_path.to_str().unwrap()).expect("explicit nulls in config");
+    assert_eq!(cfg.listen, "127.0.0.1:8080");
+    assert_eq!(cfg.start_time, 1800);
+    assert!(cfg.engine.args.is_empty());
+
+    assert!(polystrata_rs::config::parse_loopback_host_port("127.0.0.1:80[80").is_err());
+    assert!(polystrata_rs::config::parse_loopback_host_port("[::1%1]:8080").is_err());
+    assert!(polystrata_rs::config::parse_loopback_host_port("[::ffff:127.0.0.1]:0").is_ok());
+    assert!(polystrata_rs::config::parse_loopback_host_port("127.0.0.1:").is_ok());
+
+    // Raw non-UTF-8 token bytes must be hashed verbatim in tokenizer_fingerprint (not collapsed to "").
+    let mut gguf_a = Vec::new();
+    let mut gguf_b = Vec::new();
+    let build = |out: &mut Vec<u8>, raw_tok: &[u8]| {
+        let push_str = |b: &mut Vec<u8>, s: &[u8]| {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s);
+        };
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes());
+        push_str(out, b"tokenizer.ggml.tokens");
+        out.extend_from_slice(&9u32.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes());
+        push_str(out, raw_tok);
+    };
+    build(&mut gguf_a, &[0xff]);
+    build(&mut gguf_b, &[0xfe]);
+    let path_a = dir.path().join("a.gguf");
+    let path_b = dir.path().join("b.gguf");
+    fs::write(&path_a, gguf_a).unwrap();
+    fs::write(&path_b, gguf_b).unwrap();
+    let meta_a = polystrata_rs::gguf::read_tokenizer_metadata(path_a.to_str().unwrap()).unwrap();
+    let meta_b = polystrata_rs::gguf::read_tokenizer_metadata(path_b.to_str().unwrap()).unwrap();
+    assert_ne!(
+        tokenizer_fingerprint(&meta_a),
+        tokenizer_fingerprint(&meta_b)
+    );
+}

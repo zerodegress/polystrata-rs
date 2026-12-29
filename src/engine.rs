@@ -16,7 +16,6 @@ use crate::cancel::Cancellation;
 use crate::completion_metrics::{parse_completion_metrics, CompletionMetrics};
 use crate::config::EngineConfig;
 use crate::error::AppError;
-use crate::profile_lock::ProfileLease;
 use crate::token_frequency::TokenFrequency;
 
 pub const QUEUE_CAPACITY: usize = 17;
@@ -25,6 +24,38 @@ pub const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 const STDOUT_LIMIT: usize = 1 << 20;
 const STDERR_LIMIT: usize = 4096;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone)]
+pub enum LaunchError {
+    Timeout(String),
+    Canceled(String),
+    Other(String),
+}
+
+impl fmt::Display for LaunchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Timeout(message) | Self::Canceled(message) | Self::Other(message) => {
+                f.write_str(message)
+            }
+        }
+    }
+}
+
+impl std::error::Error for LaunchError {}
+
+#[derive(Debug)]
+pub enum TokenDecision {
+    Continue,
+    Stop,
+    Error(AppError),
+}
+
+pub struct SyncGeneration {
+    pub events: mpsc::Receiver<i64>,
+    pub ack: mpsc::Sender<TokenDecision>,
+    pub finished: oneshot::Receiver<Result<GenerationResult, AppError>>,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct GenerationResult {
@@ -143,7 +174,6 @@ pub struct Engine {
     shared: Arc<Shared>,
     max_context: i64,
     actor_tx: Option<mpsc::UnboundedSender<ActorCommand>>,
-    profile_lease: Mutex<Option<Arc<ProfileLease>>>,
 }
 
 impl fmt::Debug for Engine {
@@ -159,6 +189,14 @@ enum ActorCommand {
         cancel: Cancellation,
         stop: Cancellation,
         tx: mpsc::Sender<GenerationEvent>,
+    },
+    GenerateSync {
+        command: Vec<u8>,
+        lane_permit: LanePermit,
+        cancel: Cancellation,
+        events_tx: mpsc::Sender<i64>,
+        ack_rx: mpsc::Receiver<TokenDecision>,
+        finished_tx: oneshot::Sender<Result<GenerationResult, AppError>>,
     },
     Quit,
     ForceKill,
@@ -204,11 +242,25 @@ impl Engine {
             shared: Arc::new(Shared::new(queue_capacity, None)),
             max_context,
             actor_tx: None,
-            profile_lease: Mutex::new(None),
         })
     }
 
     pub async fn start(cfg: EngineConfig, startup_timeout: Duration) -> Result<Arc<Self>, String> {
+        Self::start_with_cancel(cfg, startup_timeout, Cancellation::new())
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    pub async fn start_with_cancel(
+        cfg: EngineConfig,
+        startup_timeout: Duration,
+        cancel: Cancellation,
+    ) -> Result<Arc<Self>, LaunchError> {
+        if cancel.is_cancelled() {
+            return Err(LaunchError::Canceled(
+                "start strata-poly: context canceled".to_string(),
+            ));
+        }
         let mut args = cfg.args.clone();
         if !args.iter().any(|arg| arg == "--serve") {
             args.push("--serve".to_string());
@@ -223,36 +275,46 @@ impl Engine {
         if !cfg.dir.is_empty() {
             command.current_dir(&cfg.dir);
         }
-        let mut child = command.spawn().map_err(|error| error.to_string())?;
+        if let Some(lease) = &cfg.profile_lease {
+            lease.inherit_on_command(&mut command);
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|error| LaunchError::Other(error.to_string()))?;
         let Some(stdin) = child.stdin.take() else {
             let _ = child.start_kill();
             let _ = child.wait().await;
-            return Err("engine stdin is unavailable".to_string());
+            return Err(LaunchError::Other(
+                "engine stdin is unavailable".to_string(),
+            ));
         };
         let Some(stdout) = child.stdout.take() else {
             let _ = child.start_kill();
             let _ = child.wait().await;
-            return Err("engine stdout is unavailable".to_string());
+            return Err(LaunchError::Other(
+                "engine stdout is unavailable".to_string(),
+            ));
         };
         let Some(stderr) = child.stderr.take() else {
             let _ = child.start_kill();
             let _ = child.wait().await;
-            return Err("engine stderr is unavailable".to_string());
+            return Err(LaunchError::Other(
+                "engine stderr is unavailable".to_string(),
+            ));
         };
         let shared = Arc::new(Shared::new(QUEUE_CAPACITY, cfg.frequency.clone()));
         let log_shared = shared.clone();
         let stderr_task = tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
+            let mut service_stderr = tokio::io::stderr();
             let mut buffer = [0u8; 4096];
-            use std::io::Write;
             loop {
                 match reader.read(&mut buffer).await {
                     Ok(0) | Err(_) => break,
                     Ok(count) => {
                         append_log(&log_shared.log, &buffer[..count]);
-                        let mut service_stderr = std::io::stderr().lock();
-                        let _ = service_stderr.write_all(&buffer[..count]);
-                        let _ = service_stderr.flush();
+                        let _ = service_stderr.write_all(&buffer[..count]).await;
+                        let _ = service_stderr.flush().await;
                     }
                 }
             }
@@ -292,6 +354,8 @@ impl Engine {
         tokio::spawn(actor_main(actor));
         let deadline = Instant::now() + startup_timeout;
         let wait = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => CloseStartup::Canceled,
             result = ready_rx => CloseStartup::Ready(result.unwrap_or_else(|_| Err("engine closed stdout before READY".to_string()))),
             _ = tokio::time::sleep_until(deadline) => CloseStartup::Timeout,
         };
@@ -300,12 +364,12 @@ impl Engine {
                 shared,
                 max_context,
                 actor_tx: Some(cmd_tx),
-                profile_lease: Mutex::new(cfg.profile_lease.clone()),
             })),
             other => {
-                let reason = match other {
-                    CloseStartup::Ready(Err(reason)) => reason,
-                    CloseStartup::Timeout => "context deadline exceeded".to_string(),
+                let (kind, reason) = match other {
+                    CloseStartup::Ready(Err(reason)) => (0u8, reason),
+                    CloseStartup::Timeout => (1u8, "context deadline exceeded".to_string()),
+                    CloseStartup::Canceled => (2u8, "context canceled".to_string()),
                     CloseStartup::Ready(Ok(_)) => unreachable!(),
                 };
                 let _ = cmd_tx.send(ActorCommand::ForceKill);
@@ -317,10 +381,15 @@ impl Engine {
                     .unwrap_or_else(|error| error.into_inner())
                     .clone();
                 let tail = shared.log_tail();
-                Err(format!(
+                let formatted = format!(
                     "start strata-poly: {reason} (process: {})\n{tail}",
                     status.as_deref().unwrap_or("<nil>")
-                ))
+                );
+                Err(match kind {
+                    1 => LaunchError::Timeout(formatted),
+                    2 => LaunchError::Canceled(formatted),
+                    _ => LaunchError::Other(formatted),
+                })
             }
         }
     }
@@ -380,6 +449,7 @@ impl Engine {
         let permit = tokio::select! {
             biased;
             _ = self.shared.shutdown.cancelled() => return Err(AppError::unavailable()),
+            _ = self.shared.closed.cancelled() => return Err(AppError::unavailable()),
             _ = cancel.cancelled() => return Err(AppError::Canceled),
             permit = self.shared.lane.clone().acquire_owned() => permit.map_err(|_| AppError::unavailable())?,
         };
@@ -396,6 +466,42 @@ impl Engine {
             return Err(AppError::unavailable());
         }
         Ok(LanePermit { _permit: permit })
+    }
+
+    pub fn start_generation_sync(
+        &self,
+        command: Vec<u8>,
+        lane_permit: LanePermit,
+        cancel: Cancellation,
+    ) -> Result<SyncGeneration, AppError> {
+        if cancel.is_cancelled() {
+            if self.shared.shutdown.is_cancelled() {
+                return Err(AppError::unavailable());
+            }
+            return Err(AppError::Canceled);
+        }
+        if !self.healthy() {
+            return Err(AppError::unavailable());
+        }
+        let actor_tx = self.actor_tx.as_ref().ok_or_else(AppError::unavailable)?;
+        let (events_tx, events_rx) = mpsc::channel(1);
+        let (ack_tx, ack_rx) = mpsc::channel(1);
+        let (finished_tx, finished_rx) = oneshot::channel();
+        actor_tx
+            .send(ActorCommand::GenerateSync {
+                command,
+                lane_permit,
+                cancel,
+                events_tx,
+                ack_rx,
+                finished_tx,
+            })
+            .map_err(|_| AppError::unavailable())?;
+        Ok(SyncGeneration {
+            events: events_rx,
+            ack: ack_tx,
+            finished: finished_rx,
+        })
     }
 
     pub fn start_generation(
@@ -531,16 +637,13 @@ impl Engine {
 
     fn clear_resources(&self) {
         self.shared.clear_frequency();
-        *self
-            .profile_lease
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = None;
     }
 }
 
 enum CloseStartup {
     Ready(Result<i64, String>),
     Timeout,
+    Canceled,
 }
 
 async fn actor_main(mut actor: Actor) {
@@ -577,6 +680,14 @@ impl Actor {
                 StartupEvent::Cmd(Some(ActorCommand::Quit)) => {
                     self.terminate().await;
                     return Err("context canceled".to_string());
+                }
+                StartupEvent::Cmd(Some(ActorCommand::GenerateSync {
+                    lane_permit,
+                    finished_tx,
+                    ..
+                })) => {
+                    drop(lane_permit);
+                    let _ = finished_tx.send(Err(AppError::unavailable()));
                 }
                 StartupEvent::Cmd(Some(ActorCommand::Generate {
                     lane_permit, tx, ..
@@ -632,6 +743,14 @@ impl Actor {
                     self.terminate().await;
                     break;
                 }
+                StartupEvent::Cmd(Some(ActorCommand::GenerateSync {
+                    lane_permit,
+                    finished_tx,
+                    ..
+                })) => {
+                    drop(lane_permit);
+                    let _ = finished_tx.send(Err(AppError::unavailable()));
+                }
                 StartupEvent::Cmd(Some(ActorCommand::Generate {
                     lane_permit, tx, ..
                 })) => {
@@ -662,6 +781,12 @@ impl Actor {
             let event = tokio::select! {
                 cmd = self.cmd_rx.recv() => IdleEvent::Cmd(cmd),
                 msg = self.line_rx.recv() => IdleEvent::Line(msg),
+                status = async {
+                    match self.child.as_mut() {
+                        Some(child) => child.wait().await.ok(),
+                        None => std::future::pending().await,
+                    }
+                }, if self.child.is_some() => IdleEvent::Exited(status),
             };
             match event {
                 IdleEvent::Cmd(None) | IdleEvent::Cmd(Some(ActorCommand::ForceKill)) => {
@@ -685,6 +810,27 @@ impl Actor {
                         break;
                     }
                 }
+                IdleEvent::Cmd(Some(ActorCommand::GenerateSync {
+                    command,
+                    lane_permit,
+                    cancel,
+                    events_tx,
+                    ack_rx,
+                    finished_tx,
+                })) => {
+                    self.run_generation_sync(
+                        command,
+                        lane_permit,
+                        cancel,
+                        events_tx,
+                        ack_rx,
+                        finished_tx,
+                    )
+                    .await;
+                    if self.child.is_none() {
+                        break;
+                    }
+                }
                 IdleEvent::Line(Some(LineMsg::Line(_))) => continue,
                 IdleEvent::Line(Some(LineMsg::Closed(error))) => {
                     if error.is_some() {
@@ -696,6 +842,11 @@ impl Actor {
                 }
                 IdleEvent::Line(None) => {
                     self.reap().await;
+                    break;
+                }
+                IdleEvent::Exited(status) => {
+                    self.child = None;
+                    self.complete_exit(status).await;
                     break;
                 }
             }
@@ -712,6 +863,12 @@ impl Actor {
             let event = tokio::select! {
                 cmd = self.cmd_rx.recv() => IdleEvent::Cmd(cmd),
                 msg = self.line_rx.recv() => IdleEvent::Line(msg),
+                status = async {
+                    match self.child.as_mut() {
+                        Some(child) => child.wait().await.ok(),
+                        None => std::future::pending().await,
+                    }
+                }, if self.child.is_some() => IdleEvent::Exited(status),
             };
             match event {
                 IdleEvent::Cmd(None) | IdleEvent::Cmd(Some(ActorCommand::ForceKill)) => {
@@ -727,6 +884,14 @@ impl Actor {
                         .send(GenerationEvent::Finished(Err(AppError::unavailable())))
                         .await;
                 }
+                IdleEvent::Cmd(Some(ActorCommand::GenerateSync {
+                    lane_permit,
+                    finished_tx,
+                    ..
+                })) => {
+                    drop(lane_permit);
+                    let _ = finished_tx.send(Err(AppError::unavailable()));
+                }
                 IdleEvent::Line(Some(LineMsg::Line(_))) => continue,
                 IdleEvent::Line(Some(LineMsg::Closed(error))) => {
                     if error.is_some() {
@@ -740,8 +905,474 @@ impl Actor {
                     self.reap().await;
                     break;
                 }
+                IdleEvent::Exited(status) => {
+                    self.child = None;
+                    self.complete_exit(status).await;
+                    break;
+                }
             }
         }
+    }
+
+    async fn run_generation_sync(
+        &mut self,
+        command: Vec<u8>,
+        lane_permit: LanePermit,
+        cancel: Cancellation,
+        events_tx: mpsc::Sender<i64>,
+        mut ack_rx: mpsc::Receiver<TokenDecision>,
+        finished_tx: oneshot::Sender<Result<GenerationResult, AppError>>,
+    ) {
+        let shared = self.shared.clone();
+        if shared.shutdown.is_cancelled() || cancel.is_cancelled() {
+            let error = if shared.shutdown.is_cancelled() {
+                AppError::unavailable()
+            } else {
+                AppError::Canceled
+            };
+            drop(lane_permit);
+            drop(events_tx);
+            let _ = finished_tx.send(Err(error));
+            return;
+        }
+        let send_result = match self.stdin.as_mut() {
+            Some(stdin) => write_command(stdin, &command).await,
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "engine stdin is unavailable",
+            )),
+        };
+        if let Err(error) = send_result {
+            self.terminate().await;
+            let error = AppError::other(format!("send GEN: {error}"));
+            drop(lane_permit);
+            drop(events_tx);
+            let _ = finished_tx.send(Err(error));
+            return;
+        }
+        let progress_timeout = shared.progress_timeout();
+        let mut last_reset = Instant::now();
+        let mut progress_deadline = Some(last_reset + progress_timeout);
+        let reset_every = std::cmp::min(Duration::from_secs(1), progress_timeout / 4);
+        let mut stop_deadline: Option<Instant> = None;
+        let mut request_err: Option<AppError> = None;
+        let mut prefilled: i64 = -1;
+        let mut pending: Option<BTreeMap<usize, u64>> =
+            shared.frequency_arc().map(|_| BTreeMap::new());
+        let outcome: Result<GenerationResult, AppError> = 'generation: loop {
+            let progress_at = progress_deadline.unwrap_or(last_reset);
+            let stop_at = stop_deadline.unwrap_or(last_reset);
+            let event = tokio::select! {
+                _ = shared.shutdown.cancelled(), if stop_deadline.is_none() => LoopEvent::Shutdown,
+                _ = cancel.cancelled(), if stop_deadline.is_none() => LoopEvent::Cancel,
+                cmd = self.cmd_rx.recv() => LoopEvent::Cmd(cmd),
+                _ = tokio::time::sleep_until(progress_at), if progress_deadline.is_some() => LoopEvent::ProgressTimeout,
+                _ = tokio::time::sleep_until(stop_at), if stop_deadline.is_some() => LoopEvent::StopTimeout,
+                msg = self.line_rx.recv() => LoopEvent::Line(msg),
+            };
+            match event {
+                LoopEvent::Shutdown => {
+                    if let Err(error) = self
+                        .begin_stop(
+                            &mut progress_deadline,
+                            &mut stop_deadline,
+                            &mut request_err,
+                            Some(AppError::unavailable()),
+                        )
+                        .await
+                    {
+                        break 'generation Err(error);
+                    }
+                }
+                LoopEvent::Cancel => {
+                    let error = if shared.shutdown.is_cancelled() {
+                        AppError::unavailable()
+                    } else {
+                        AppError::Canceled
+                    };
+                    if let Err(error) = self
+                        .begin_stop(
+                            &mut progress_deadline,
+                            &mut stop_deadline,
+                            &mut request_err,
+                            Some(error),
+                        )
+                        .await
+                    {
+                        break 'generation Err(error);
+                    }
+                }
+                LoopEvent::Stop | LoopEvent::ReceiverClosed | LoopEvent::Reserved => {}
+                LoopEvent::ProgressTimeout => {
+                    shared.stalled.store(true, Ordering::SeqCst);
+                    if let Err(error) = self
+                        .begin_stop(
+                            &mut progress_deadline,
+                            &mut stop_deadline,
+                            &mut request_err,
+                            Some(AppError::stalled()),
+                        )
+                        .await
+                    {
+                        break 'generation Err(error);
+                    }
+                }
+                LoopEvent::StopTimeout => {
+                    let grace_error = "strata-poly did not finish after STOP";
+                    let error = match request_err.take() {
+                        Some(AppError::Stalled(message)) => {
+                            AppError::Stalled(format!("{message}\n{grace_error}"))
+                        }
+                        Some(AppError::Unavailable(message)) => {
+                            AppError::Unavailable(format!("{message}\n{grace_error}"))
+                        }
+                        Some(AppError::Other(message)) => {
+                            AppError::Other(format!("{message}\n{grace_error}"))
+                        }
+                        Some(other) => other,
+                        None => AppError::other(grace_error),
+                    };
+                    self.terminate().await;
+                    break 'generation Err(error);
+                }
+                LoopEvent::Cmd(cmd) => match cmd {
+                    None | Some(ActorCommand::ForceKill) => {
+                        self.terminate().await;
+                        let error = request_err.take().unwrap_or_else(AppError::unavailable);
+                        break 'generation Err(error);
+                    }
+                    Some(ActorCommand::Quit) => {}
+                    Some(ActorCommand::Generate {
+                        lane_permit: extra_lane,
+                        tx: extra_tx,
+                        ..
+                    }) => {
+                        drop(extra_lane);
+                        let _ = extra_tx
+                            .send(GenerationEvent::Finished(Err(AppError::unavailable())))
+                            .await;
+                    }
+                    Some(ActorCommand::GenerateSync {
+                        lane_permit: extra_lane,
+                        finished_tx: extra_finished,
+                        ..
+                    }) => {
+                        drop(extra_lane);
+                        let _ = extra_finished.send(Err(AppError::unavailable()));
+                    }
+                },
+                LoopEvent::Line(msg) => match msg {
+                    Some(LineMsg::Line(raw)) => {
+                        let text = String::from_utf8_lossy(&raw);
+                        if raw.len() >= 2 && raw[0] == b'T' && (raw[1] == b' ' || raw[1] == b'\t') {
+                            if let Some(id) = parse_token_bytes(&raw) {
+                                if stop_deadline.is_some() {
+                                    continue 'generation;
+                                }
+                                let now = Instant::now();
+                                reset_progress(
+                                    &shared,
+                                    now,
+                                    &mut last_reset,
+                                    &mut progress_deadline,
+                                    reset_every,
+                                );
+                                if let (Some(frequency), Some(map)) =
+                                    (shared.frequency_arc(), pending.as_mut())
+                                {
+                                    if id >= 0 {
+                                        frequency.track(map, id as usize);
+                                    }
+                                }
+                                // Synchronously hand token to caller and await its decision,
+                                // matching Go's inline `onToken(ev.id)` semantics.
+                                enum AckWait {
+                                    Sent,
+                                    Decision(Option<TokenDecision>),
+                                    Shutdown,
+                                    Cancel,
+                                    ProgressTimeout,
+                                    Cmd(Option<ActorCommand>),
+                                }
+                                let send_wait = {
+                                    let progress_at = progress_deadline.unwrap_or(last_reset);
+                                    tokio::select! {
+                                        biased;
+                                        _ = shared.shutdown.cancelled() => AckWait::Shutdown,
+                                        _ = cancel.cancelled() => AckWait::Cancel,
+                                        cmd = self.cmd_rx.recv() => AckWait::Cmd(cmd),
+                                        _ = tokio::time::sleep_until(progress_at), if progress_deadline.is_some() => AckWait::ProgressTimeout,
+                                        res = events_tx.send(id) => match res {
+                                            Ok(()) => AckWait::Sent,
+                                            Err(_) => AckWait::Decision(None),
+                                        }
+                                    }
+                                };
+                                let ack_wait = match send_wait {
+                                    AckWait::Sent => {
+                                        let progress_at = progress_deadline.unwrap_or(last_reset);
+                                        tokio::select! {
+                                            biased;
+                                            _ = shared.shutdown.cancelled() => AckWait::Shutdown,
+                                            _ = cancel.cancelled() => AckWait::Cancel,
+                                            cmd = self.cmd_rx.recv() => AckWait::Cmd(cmd),
+                                            _ = tokio::time::sleep_until(progress_at), if progress_deadline.is_some() => AckWait::ProgressTimeout,
+                                            dec = ack_rx.recv() => AckWait::Decision(dec),
+                                        }
+                                    }
+                                    other => other,
+                                };
+                                match ack_wait {
+                                    AckWait::Sent
+                                    | AckWait::Decision(Some(TokenDecision::Continue)) => {}
+                                    AckWait::Decision(Some(TokenDecision::Stop)) => {
+                                        if let Err(error) = self
+                                            .begin_stop(
+                                                &mut progress_deadline,
+                                                &mut stop_deadline,
+                                                &mut request_err,
+                                                None,
+                                            )
+                                            .await
+                                        {
+                                            break 'generation Err(error);
+                                        }
+                                    }
+                                    AckWait::Decision(Some(TokenDecision::Error(err))) => {
+                                        if let Err(error) = self
+                                            .begin_stop(
+                                                &mut progress_deadline,
+                                                &mut stop_deadline,
+                                                &mut request_err,
+                                                Some(err),
+                                            )
+                                            .await
+                                        {
+                                            break 'generation Err(error);
+                                        }
+                                    }
+                                    AckWait::Decision(None) => {
+                                        let err = if shared.shutdown.is_cancelled() {
+                                            AppError::unavailable()
+                                        } else {
+                                            AppError::Canceled
+                                        };
+                                        if let Err(error) = self
+                                            .begin_stop(
+                                                &mut progress_deadline,
+                                                &mut stop_deadline,
+                                                &mut request_err,
+                                                Some(err),
+                                            )
+                                            .await
+                                        {
+                                            break 'generation Err(error);
+                                        }
+                                    }
+                                    AckWait::Shutdown => {
+                                        if let Err(error) = self
+                                            .begin_stop(
+                                                &mut progress_deadline,
+                                                &mut stop_deadline,
+                                                &mut request_err,
+                                                Some(AppError::unavailable()),
+                                            )
+                                            .await
+                                        {
+                                            break 'generation Err(error);
+                                        }
+                                    }
+                                    AckWait::Cancel => {
+                                        let err = if shared.shutdown.is_cancelled() {
+                                            AppError::unavailable()
+                                        } else {
+                                            AppError::Canceled
+                                        };
+                                        if let Err(error) = self
+                                            .begin_stop(
+                                                &mut progress_deadline,
+                                                &mut stop_deadline,
+                                                &mut request_err,
+                                                Some(err),
+                                            )
+                                            .await
+                                        {
+                                            break 'generation Err(error);
+                                        }
+                                    }
+                                    AckWait::ProgressTimeout => {
+                                        shared.stalled.store(true, Ordering::SeqCst);
+                                        if let Err(error) = self
+                                            .begin_stop(
+                                                &mut progress_deadline,
+                                                &mut stop_deadline,
+                                                &mut request_err,
+                                                Some(AppError::stalled()),
+                                            )
+                                            .await
+                                        {
+                                            break 'generation Err(error);
+                                        }
+                                    }
+                                    AckWait::Cmd(None | Some(ActorCommand::ForceKill)) => {
+                                        self.terminate().await;
+                                        let error = request_err
+                                            .take()
+                                            .unwrap_or_else(AppError::unavailable);
+                                        break 'generation Err(error);
+                                    }
+                                    AckWait::Cmd(Some(ActorCommand::Quit)) => {}
+                                    AckWait::Cmd(Some(ActorCommand::Generate {
+                                        lane_permit: extra_lane,
+                                        tx: extra_tx,
+                                        ..
+                                    })) => {
+                                        drop(extra_lane);
+                                        let _ = extra_tx
+                                            .send(GenerationEvent::Finished(Err(
+                                                AppError::unavailable(),
+                                            )))
+                                            .await;
+                                    }
+                                    AckWait::Cmd(Some(ActorCommand::GenerateSync {
+                                        lane_permit: extra_lane,
+                                        finished_tx: extra_finished,
+                                        ..
+                                    })) => {
+                                        drop(extra_lane);
+                                        let _ = extra_finished.send(Err(AppError::unavailable()));
+                                    }
+                                }
+                            } else {
+                                if stop_deadline.is_some() {
+                                    continue 'generation;
+                                }
+                                self.terminate().await;
+                                let error = AppError::other(format!(
+                                    "invalid token event {:?}",
+                                    text.as_ref()
+                                ));
+                                break 'generation Err(error);
+                            }
+                            continue 'generation;
+                        }
+                        let fields: Vec<&str> = text.split_whitespace().collect();
+                        if fields.is_empty() {
+                            continue 'generation;
+                        }
+                        match fields[0] {
+                            "RESUME" | "PP" => {
+                                if fields.len() >= 2 && stop_deadline.is_none() {
+                                    if let Ok(progress) = fields[1].parse::<i64>() {
+                                        if progress > prefilled {
+                                            prefilled = progress;
+                                            let now = Instant::now();
+                                            reset_progress(
+                                                &shared,
+                                                now,
+                                                &mut last_reset,
+                                                &mut progress_deadline,
+                                                reset_every,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            "DONE" => {
+                                if fields.len() < 6 {
+                                    self.terminate().await;
+                                    let error = AppError::other(format!(
+                                        "invalid completion event {:?}",
+                                        text.as_ref()
+                                    ));
+                                    break 'generation Err(error);
+                                }
+                                let tokens = match fields[1].parse::<i64>() {
+                                    Ok(tokens) if tokens >= 0 => tokens,
+                                    _ => {
+                                        self.terminate().await;
+                                        let error = AppError::other(format!(
+                                            "invalid completion event {:?}",
+                                            text.as_ref()
+                                        ));
+                                        break 'generation Err(error);
+                                    }
+                                };
+                                let prompt = match fields[2].parse::<i64>() {
+                                    Ok(prompt) if prompt >= 0 => prompt,
+                                    _ => {
+                                        self.terminate().await;
+                                        let error = AppError::other(format!(
+                                            "invalid prompt token count in {:?}",
+                                            text.as_ref()
+                                        ));
+                                        break 'generation Err(error);
+                                    }
+                                };
+                                let metrics = parse_completion_metrics(&fields, tokens);
+                                shared.last_completion.store(metrics.map(Arc::new));
+                                if request_err.is_none() {
+                                    if let (Some(frequency), Some(map)) =
+                                        (shared.frequency_arc(), pending.as_ref())
+                                    {
+                                        frequency.commit(map);
+                                    }
+                                }
+                                let finish = if fields[5] == "length" && stop_deadline.is_none() {
+                                    "length"
+                                } else {
+                                    "stop"
+                                };
+                                shared.stalled.store(false, Ordering::SeqCst);
+                                let result = GenerationResult {
+                                    prompt_tokens: prompt,
+                                    tokens,
+                                    finish: finish.to_string(),
+                                };
+                                let error = request_err.take();
+                                break 'generation match error {
+                                    Some(error) => Err(error),
+                                    None => Ok(result),
+                                };
+                            }
+                            "ERR" => {
+                                shared.stalled.store(false, Ordering::SeqCst);
+                                eprintln!("strata-poly: {}", text);
+                                let error = match request_err.take() {
+                                    Some(error) => error,
+                                    None => {
+                                        let reason =
+                                            text.strip_prefix("ERR").unwrap_or(&text).trim();
+                                        AppError::other(format!(
+                                            "engine rejected generation: {reason}"
+                                        ))
+                                    }
+                                };
+                                break 'generation Err(error);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(LineMsg::Closed(read_error)) => {
+                        if read_error.is_some() {
+                            self.terminate().await;
+                        } else {
+                            self.reap().await;
+                        }
+                        let error = finish_unavailable_error(request_err.take(), read_error);
+                        break 'generation Err(error);
+                    }
+                    None => {
+                        self.reap().await;
+                        let error = finish_unavailable_error(request_err.take(), None);
+                        break 'generation Err(error);
+                    }
+                },
+            }
+        };
+        drop(lane_permit);
+        drop(events_tx);
+        let _ = finished_tx.send(outcome);
     }
 
     async fn run_generation(
@@ -938,6 +1569,14 @@ impl Actor {
                         let _ = extra_tx
                             .send(GenerationEvent::Finished(Err(AppError::unavailable())))
                             .await;
+                    }
+                    Some(ActorCommand::GenerateSync {
+                        lane_permit: extra_lane,
+                        finished_tx: extra_finished,
+                        ..
+                    }) => {
+                        drop(extra_lane);
+                        let _ = extra_finished.send(Err(AppError::unavailable()));
                     }
                 },
                 LoopEvent::Line(msg) => match msg {
@@ -1148,6 +1787,7 @@ impl Actor {
     }
 
     async fn terminate(&mut self) {
+        self.shared.closed.cancel();
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
             let status = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
@@ -1210,6 +1850,7 @@ enum StartupEvent {
 enum IdleEvent {
     Cmd(Option<ActorCommand>),
     Line(Option<LineMsg>),
+    Exited(Option<ExitStatus>),
 }
 
 fn duration_ns(duration: Duration) -> u64 {
@@ -1386,7 +2027,7 @@ async fn read_line_bounded<R: AsyncBufRead + Unpin>(
             return Ok(Some(line));
         }
         if let Some(position) = available.iter().position(|&byte| byte == b'\n') {
-            if line.len() + position > limit {
+            if line.len() + position + 1 > limit {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "bufio.Scanner: token too long",

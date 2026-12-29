@@ -410,3 +410,73 @@ async fn test_vision_timeouts_and_quit_marker() {
     assert_eq!(fs::read_to_string(&marker).unwrap(), "quit\n");
     drop(cleanup);
 }
+
+#[tokio::test]
+async fn test_vision_idle_timeout_sends_quit_and_cancel_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("idle-quit-marker");
+    let stub = write_stub(dir.path(), "idle-quit-stub.sh", OK_TWO_SCRIPT);
+    let encoder = VisionEncoder::new(
+        stub_config(&stub, vec![marker.to_string_lossy().into_owned()]),
+        Duration::from_secs(2),
+    );
+    encoder.set_idle_timeout(Duration::from_millis(120));
+    let mut request = request_with_images(&["/9j/"]);
+    let cleanup = encoder.encode_images(&mut request, 4).await.unwrap();
+    assert!(!marker.exists());
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(
+        fs::read_to_string(&marker).expect("idle timeout must send QUIT"),
+        "quit\n"
+    );
+    drop(cleanup);
+    encoder.close().await;
+
+    let cancel_script = write_stub(
+        dir.path(),
+        "cancel-enc.sh",
+        r#"#!/bin/sh
+printf 'READY stub\n'
+while IFS= read -r line; do
+  case "$line" in
+    QUIT*) exit 0 ;;
+    ENC*)
+      set -- $line
+      if [ "$(cat "$2" 2>/dev/null || true)" = "SLOW" ]; then
+        sleep 10
+        exit 0
+      fi
+      printf '\123\126\105\061\002\000\000\000\002\000\000\000\001\000\000\000\001\000\000\000' > "$3"
+      printf '\000\000\000\000\000\000\000\000' >> "$3"
+      printf 'OK 2\n'
+      ;;
+  esac
+done
+"#,
+    );
+    let encoder = VisionEncoder::new(
+        stub_config(&cancel_script, Vec::new()),
+        Duration::from_secs(10),
+    );
+    let cancel = polystrata_rs::cancel::Cancellation::new();
+    let shutdown = polystrata_rs::cancel::Cancellation::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancel_trigger.cancel();
+    });
+    let mut slow_req = request_with_images(&["U0xPVw=="]); // base64("SLOW")
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        encoder.encode_images_with_cancel(&mut slow_req, 4, &cancel, &shutdown),
+    )
+    .await
+    .expect("cancel must not hang")
+    .unwrap_err();
+    assert!(err.is_canceled(), "{err}");
+    let mut ok_req = request_with_images(&["/9j/"]);
+    let cleanup = encoder.encode_images(&mut ok_req, 4).await.unwrap();
+    assert_eq!(ok_req.messages[0].parts[0].rows, 2);
+    drop(cleanup);
+    encoder.close().await;
+}

@@ -1,31 +1,72 @@
-use std::net::SocketAddr;
+use std::collections::BTreeMap;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::value::RawValue;
-use tokio::net::TcpListener;
-use tokio::sync::{mpsc, RwLock};
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use serde_json::Value;
+use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio_stream::Stream;
 use tonic::{Request, Response, Status};
 
 use crate::api::{Api, CompleteOutput};
-use crate::cancel::Cancellation;
+use crate::cancel::{CancelOnDrop, Cancellation};
 use crate::config::{self, Config};
+use crate::engine::LaunchError;
 use crate::error::AppError;
 use crate::proto;
 use crate::proto::backend_server::{Backend as BackendService, BackendServer};
 use crate::runtime::{self, LoadedModel};
 use crate::tokenizer::Tokenizer;
 use crate::types::{
-    ChatMessage, ChatRequest, ContentPart, StopSequences, ToolCall, ToolDefinition,
+    ChatMessage, ChatRequest, ContentPart, FunctionCall, StopSequences, ToolCall, ToolDefinition,
+    ToolFunction,
 };
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn link_shutdown(shutdown: &Cancellation, cancel: &Cancellation) -> AbortOnDrop {
+    let shutdown = shutdown.clone();
+    let cancel = cancel.clone();
+    AbortOnDrop(tokio::spawn(async move {
+        shutdown.cancelled().await;
+        cancel.cancel();
+    }))
+}
+
+pub struct PredictStreamBody {
+    rx: mpsc::Receiver<Result<proto::Reply, Status>>,
+    _guard: CancelOnDrop,
+    _shutdown_link: AbortOnDrop,
+    first: Option<Result<proto::Reply, Status>>,
+}
+
+impl Stream for PredictStreamBody {
+    type Item = Result<proto::Reply, Status>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if let Some(first) = this.first.take() {
+            return Poll::Ready(Some(first));
+        }
+        this.rx.poll_recv(cx)
+    }
+}
+
 pub struct Backend {
     base: Config,
     current: Arc<RwLock<Option<LoadedModel>>>,
+    shutdown: Cancellation,
 }
 
 impl Backend {
@@ -33,6 +74,7 @@ impl Backend {
         Self {
             base,
             current: Arc::new(RwLock::new(None)),
+            shutdown: Cancellation::new(),
         }
     }
 
@@ -40,6 +82,16 @@ impl Backend {
         Self {
             base,
             current: Arc::new(RwLock::new(current)),
+            shutdown: Cancellation::new(),
+        }
+    }
+
+    pub fn cancel_all(&self) {
+        self.shutdown.cancel();
+        if let Ok(guard) = self.current.try_read() {
+            if let Some(loaded) = guard.as_ref() {
+                loaded.api.engine().mark_unavailable();
+            }
         }
     }
 
@@ -73,9 +125,152 @@ fn next_completion_id() -> String {
 fn complete_error(err: AppError) -> Status {
     if err.is_image_input() || err.is_prompt_too_long() {
         Status::invalid_argument(err.to_string())
+    } else if err.is_canceled() {
+        Status::cancelled(err.to_string())
     } else {
         Status::unknown(err.to_string())
     }
+}
+
+fn launch_error(err: LaunchError) -> Status {
+    match err {
+        LaunchError::Timeout(message) => Status::deadline_exceeded(message),
+        LaunchError::Canceled(message) => Status::cancelled(message),
+        LaunchError::Other(message) => Status::unknown(message),
+    }
+}
+
+fn lookup_field<'a>(map: &'a BTreeMap<String, Box<RawValue>>, field: &str) -> Option<&'a str> {
+    let mut found = None;
+    for (key, value) in map {
+        if key.eq_ignore_ascii_case(field) {
+            if key == field {
+                return Some(value.get());
+            }
+            found = Some(value.get());
+        }
+    }
+    found
+}
+
+fn parse_lenient_string(raw: Option<&str>) -> Result<String, String> {
+    let Some(raw) = raw else {
+        return Ok(String::new());
+    };
+    let trimmed = raw.trim();
+    if trimmed == "null" {
+        return Ok(String::new());
+    }
+    serde_json::from_str::<String>(trimmed).map_err(|err| err.to_string())
+}
+
+fn parse_lenient_bool(raw: Option<&str>) -> Result<bool, String> {
+    let Some(raw) = raw else {
+        return Ok(false);
+    };
+    let trimmed = raw.trim();
+    if trimmed == "null" {
+        return Ok(false);
+    }
+    serde_json::from_str::<bool>(trimmed).map_err(|err| err.to_string())
+}
+
+fn parse_localai_tool_calls(raw: &str) -> Result<Vec<ToolCall>, String> {
+    let trimmed = raw.trim();
+    if trimmed == "null" {
+        return Ok(Vec::new());
+    }
+    let items: Vec<Box<RawValue>> = serde_json::from_str(trimmed).map_err(|err| err.to_string())?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let item_raw = item.get().trim();
+        if item_raw == "null" {
+            out.push(ToolCall::default());
+            continue;
+        }
+        let map: BTreeMap<String, Box<RawValue>> =
+            serde_json::from_str(item_raw).map_err(|err| err.to_string())?;
+        let id = parse_lenient_string(lookup_field(&map, "id"))?;
+        let kind = parse_lenient_string(lookup_field(&map, "type"))?;
+        let function = match lookup_field(&map, "function").map(str::trim) {
+            None | Some("null") => FunctionCall::default(),
+            Some(fn_raw) => {
+                let fn_map: BTreeMap<String, Box<RawValue>> =
+                    serde_json::from_str(fn_raw).map_err(|err| err.to_string())?;
+                FunctionCall {
+                    name: parse_lenient_string(lookup_field(&fn_map, "name"))?,
+                    arguments: parse_lenient_string(lookup_field(&fn_map, "arguments"))?,
+                }
+            }
+        };
+        out.push(ToolCall { id, kind, function });
+    }
+    Ok(out)
+}
+
+fn parse_localai_tools(raw: &str) -> Result<Vec<ToolDefinition>, String> {
+    let trimmed = raw.trim();
+    if trimmed == "null" {
+        return Ok(Vec::new());
+    }
+    let items: Vec<Box<RawValue>> = serde_json::from_str(trimmed).map_err(|err| err.to_string())?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let item_raw = item.get().trim();
+        if item_raw == "null" {
+            out.push(ToolDefinition::default());
+            continue;
+        }
+        let map: BTreeMap<String, Box<RawValue>> =
+            serde_json::from_str(item_raw).map_err(|err| err.to_string())?;
+        let kind = parse_lenient_string(lookup_field(&map, "type"))?;
+        let function = match lookup_field(&map, "function").map(str::trim) {
+            None | Some("null") => ToolFunction::default(),
+            Some(fn_raw) => {
+                let fn_map: BTreeMap<String, Box<RawValue>> =
+                    serde_json::from_str(fn_raw).map_err(|err| err.to_string())?;
+                let parameters = match lookup_field(&fn_map, "parameters") {
+                    None => None,
+                    Some(param_raw) => Some(
+                        RawValue::from_string(param_raw.to_string())
+                            .map_err(|err| err.to_string())?,
+                    ),
+                };
+                ToolFunction {
+                    name: parse_lenient_string(lookup_field(&fn_map, "name"))?,
+                    description: parse_lenient_string(lookup_field(&fn_map, "description"))?,
+                    parameters,
+                    strict: parse_lenient_bool(lookup_field(&fn_map, "strict"))?,
+                }
+            }
+        };
+        out.push(ToolDefinition { kind, function });
+    }
+    Ok(out)
+}
+
+fn parse_localai_logit_bias(raw: &str) -> Result<BTreeMap<i64, f64>, String> {
+    let trimmed = raw.trim();
+    if trimmed == "null" {
+        return Ok(BTreeMap::new());
+    }
+    let map: BTreeMap<String, Value> =
+        serde_json::from_str(trimmed).map_err(|err| err.to_string())?;
+    let mut out = BTreeMap::new();
+    for (key, value) in map {
+        let id = key
+            .parse::<i64>()
+            .map_err(|err| format!("invalid logit_bias key {key:?}: {err}"))?;
+        let bias = match value {
+            Value::Null => 0.0,
+            Value::Number(num) => num
+                .as_f64()
+                .ok_or_else(|| format!("invalid logit_bias value for {key:?}"))?,
+            _ => return Err(format!("invalid logit_bias value for {key:?}")),
+        };
+        out.insert(id, bias);
+    }
+    Ok(out)
 }
 
 fn family_matches(family: &str, architecture: &str) -> bool {
@@ -123,11 +318,6 @@ pub fn predict_request(
         || options.logprobs != 0
         || options.top_logprobs != 0
         || options.ignore_eos
-        || options.prompt_cache_all
-        || options.prompt_cache_ro
-        || !options.prompt_cache_path.is_empty()
-        || options.no_prompt_cache
-        || !options.prompt_cache_salt.is_empty()
     {
         return Err("unsupported grammar, media, logprobs or ignore_eos".to_string());
     }
@@ -144,8 +334,7 @@ pub fn predict_request(
     for message in &options.messages {
         let mut tool_calls = Vec::new();
         if !message.tool_calls.is_empty() {
-            tool_calls = serde_json::from_str::<Vec<ToolCall>>(&message.tool_calls)
-                .map_err(|err| err.to_string())?;
+            tool_calls = parse_localai_tool_calls(&message.tool_calls)?;
         }
         r.messages.push(ChatMessage {
             tool_calls,
@@ -157,8 +346,7 @@ pub fn predict_request(
         });
     }
     if !options.tools.is_empty() {
-        r.tools = serde_json::from_str::<Vec<ToolDefinition>>(&options.tools)
-            .map_err(|err| err.to_string())?;
+        r.tools = parse_localai_tools(&options.tools)?;
     }
     if !options.tool_choice.is_empty() {
         let raw = match serde_json::from_str::<Box<RawValue>>(&options.tool_choice) {
@@ -236,7 +424,7 @@ pub fn predict_request(
         r.presence_penalty = Some(options.presence_penalty as f64);
     }
     if !options.logit_bias.is_empty() {
-        r.bias = serde_json::from_str(&options.logit_bias).map_err(|err| err.to_string())?;
+        r.bias = parse_localai_logit_bias(&options.logit_bias)?;
     }
     r.validate(model)?;
     Ok(r)
@@ -264,31 +452,28 @@ async fn shutdown_signal() {
 }
 
 pub async fn serve_backend(addr: &str, path: &str) -> Result<(), String> {
-    let socket: SocketAddr = addr
-        .parse()
-        .map_err(|_| "gRPC requires a loopback IP".to_string())?;
-    if !socket.ip().is_loopback() {
-        return Err("gRPC requires a loopback IP".to_string());
-    }
+    let listener = config::bind_loopback(addr, "gRPC requires a loopback IP").await?;
     let config = config::read_config(path, true)?;
-    let listener = TcpListener::bind(socket)
-        .await
-        .map_err(|err| err.to_string())?;
     let backend = Arc::new(Backend::new(config.clone()));
     let service = BackendServer::from_arc(backend.clone())
         .max_decoding_message_size(config::request_limit(config.body_limit) as usize);
-    let incoming = tonic::transport::server::TcpIncoming::from(listener);
-    let result = tonic::transport::Server::builder()
-        .add_service(service)
-        .serve_with_incoming_shutdown(incoming, shutdown_signal())
-        .await;
+    let incoming = tonic::transport::server::TcpIncoming::from(listener)
+        .with_nodelay(Some(true))
+        .with_keepalive(Some(Duration::from_secs(15)));
+    let result = tokio::select! {
+        res = tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_incoming(incoming) => res,
+        _ = shutdown_signal() => Ok(()),
+    };
+    backend.cancel_all();
     backend.release().await;
     result.map_err(|err| err.to_string())
 }
 
 #[tonic::async_trait]
 impl BackendService for Backend {
-    type PredictStreamStream = UnboundedReceiverStream<Result<proto::Reply, Status>>;
+    type PredictStreamStream = PredictStreamBody;
 
     async fn health(
         &self,
@@ -342,27 +527,60 @@ impl BackendService for Backend {
         request: Request<proto::ModelOptions>,
     ) -> Result<Response<proto::Result>, Status> {
         let options = request.into_inner();
-        let mut guard = self.current.write().await;
-        let config =
-            config::model_config(&self.base, &options).map_err(Status::invalid_argument)?;
-        let metadata = crate::gguf::read_tokenizer_metadata(&config.tokenizer)
-            .map_err(Status::invalid_argument)?;
-        if !family_matches(&config.family, &metadata.architecture) {
-            return Err(Status::invalid_argument("model family does not match GGUF"));
+        let cancel = Cancellation::new();
+        let _guard = CancelOnDrop::new(cancel.clone());
+        let _shutdown_link = link_shutdown(&self.shutdown, &cancel);
+        let mut guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Status::cancelled("context canceled")),
+            guard = self.current.clone().write_owned() => guard,
+        };
+        let base = self.base.clone();
+        let shutdown = self.shutdown.clone();
+        let cancel_task = cancel.clone();
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let outcome = async {
+                let prepared = tokio::task::spawn_blocking(move || {
+                    let config =
+                        config::model_config(&base, &options).map_err(Status::invalid_argument)?;
+                    let metadata = crate::gguf::read_tokenizer_metadata(&config.tokenizer)
+                        .map_err(Status::invalid_argument)?;
+                    if !family_matches(&config.family, &metadata.architecture) {
+                        return Err(Status::invalid_argument("model family does not match GGUF"));
+                    }
+                    let tokenizer = Arc::new(
+                        Tokenizer::new(metadata.clone()).map_err(Status::invalid_argument)?,
+                    );
+                    Ok::<_, Status>((config, metadata, tokenizer))
+                })
+                .await
+                .map_err(|err| Status::internal(err.to_string()))??;
+                if cancel_task.is_cancelled() || shutdown.is_cancelled() {
+                    return Err(Status::cancelled("context canceled"));
+                }
+                let (config, metadata, tokenizer) = prepared;
+                if let Some(loaded) = guard.take() {
+                    loaded.close().await;
+                }
+                let loaded =
+                    runtime::launch_with_cancel(&config, &metadata, tokenizer, cancel_task)
+                        .await
+                        .map_err(launch_error)?;
+                *guard = Some(loaded);
+                Ok(())
+            }
+            .await;
+            let _ = tx.send(outcome);
+        });
+        match rx.await {
+            Ok(Ok(())) => Ok(Response::new(proto::Result {
+                success: true,
+                ..Default::default()
+            })),
+            Ok(Err(status)) => Err(status),
+            Err(_) => Err(Status::cancelled("context canceled")),
         }
-        let tokenizer =
-            Arc::new(Tokenizer::new(metadata.clone()).map_err(Status::invalid_argument)?);
-        if let Some(loaded) = guard.take() {
-            loaded.close().await;
-        }
-        let loaded = runtime::launch(&config, &metadata, tokenizer)
-            .await
-            .map_err(Status::unknown)?;
-        *guard = Some(loaded);
-        Ok(Response::new(proto::Result {
-            success: true,
-            ..Default::default()
-        }))
     }
 
     async fn tokenize_string(
@@ -372,15 +590,29 @@ impl BackendService for Backend {
         let options = request.into_inner();
         let guard = self.current.read().await;
         let api = Self::model(&guard, &options.model_identity)?;
-        let mut ids = Vec::new();
-        api.tokenizer()
-            .encode_text(
-                &mut ids,
-                &options.prompt,
-                api.engine().max_context() as isize,
-                &|| false,
-            )
-            .map_err(|err| Status::invalid_argument(err.to_string()))?;
+        let tok = api.tokenizer().clone();
+        let max_context = api.engine().max_context() as isize;
+        let prompt = options.prompt;
+        let cancel = Cancellation::new();
+        let _guard = CancelOnDrop::new(cancel.clone());
+        let shutdown = self.shutdown.clone();
+        let cancel_task = cancel.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let mut ids = Vec::new();
+            tok.encode_text(&mut ids, &prompt, max_context, &|| {
+                cancel_task.is_cancelled() || shutdown.is_cancelled()
+            })
+            .map(|()| ids)
+        })
+        .await
+        .map_err(|err| Status::internal(err.to_string()))?;
+        let ids = result.map_err(|err| {
+            if err.is_canceled() {
+                Status::cancelled(err.to_string())
+            } else {
+                Status::invalid_argument(err.to_string())
+            }
+        })?;
         let tokens: Vec<i32> = ids.iter().map(|&id| id as i32).collect();
         Ok(Response::new(proto::TokenizationResponse {
             length: tokens.len() as i32,
@@ -395,10 +627,11 @@ impl BackendService for Backend {
         let options = request.into_inner();
         let guard = self.current.read().await;
         let api = Self::model(&guard, "")?;
+        let tok = api.tokenizer().clone();
         let ids: Vec<i64> = options.tokens.iter().map(|&id| id as i64).collect();
-        let content = api
-            .tokenizer()
-            .decode_ids(&ids)
+        let content = tokio::task::spawn_blocking(move || tok.decode_ids(&ids))
+            .await
+            .map_err(|err| Status::internal(err.to_string()))?
             .map_err(|err| Status::invalid_argument(err.to_string()))?;
         Ok(Response::new(proto::DetokenizeResponse { content }))
     }
@@ -408,46 +641,14 @@ impl BackendService for Backend {
         request: Request<proto::PredictOptions>,
     ) -> Result<Response<proto::Reply>, Status> {
         let options = request.into_inner();
-        let guard = self.current.read().await;
-        let api = Self::model(&guard, &options.model_identity)?;
-        let permit = api
-            .engine()
-            .admit()
-            .map_err(|err| Status::resource_exhausted(err.to_string()))?;
-        let mut input = predict_request(&options, api.model()).map_err(Status::invalid_argument)?;
-        let id = next_completion_id();
-        let mut text = String::new();
-        let mut thinking = String::new();
-        let emit_text = &mut text;
-        let emit_thinking = &mut thinking;
-        let emit: Box<dyn FnMut(&str, bool) -> Result<(), AppError> + Send + '_> =
-            Box::new(move |s: &str, reason: bool| -> Result<(), AppError> {
-                if s.is_empty() {
-                    return Ok(());
-                }
-                if reason {
-                    emit_thinking.push_str(s);
-                } else {
-                    emit_text.push_str(s);
-                }
-                Ok(())
-            });
-        let output = api
-            .complete_with_cancel(&mut input, &id, emit, Cancellation::new())
-            .await
-            .map_err(complete_error)?;
-        let reply = final_reply(output, &text, &thinking);
-        drop(permit);
-        drop(guard);
-        Ok(Response::new(reply))
-    }
-
-    async fn predict_stream(
-        &self,
-        request: Request<proto::PredictOptions>,
-    ) -> Result<Response<Self::PredictStreamStream>, Status> {
-        let options = request.into_inner();
-        let guard = self.current.clone().read_owned().await;
+        let cancel = Cancellation::new();
+        let _guard = CancelOnDrop::new(cancel.clone());
+        let _shutdown_link = link_shutdown(&self.shutdown, &cancel);
+        let guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Status::cancelled("context canceled")),
+            guard = self.current.clone().read_owned() => guard,
+        };
         let api = Self::model(&guard, &options.model_identity)?.clone();
         let permit = api
             .engine()
@@ -455,13 +656,72 @@ impl BackendService for Backend {
             .map_err(|err| Status::resource_exhausted(err.to_string()))?;
         let mut input = predict_request(&options, api.model()).map_err(Status::invalid_argument)?;
         let id = next_completion_id();
-        let (tx, rx) = mpsc::unbounded_channel();
-        let emit_tx = tx.clone();
+        let cancel_task = cancel.clone();
+        let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
             let _guard = guard;
             let _permit = permit;
-            let cancel = Cancellation::new();
-            let emit_cancel = cancel.clone();
+            let mut text = String::new();
+            let mut thinking = String::new();
+            let emit_text = &mut text;
+            let emit_thinking = &mut thinking;
+            let emit: Box<dyn FnMut(&str, bool) -> Result<(), AppError> + Send + '_> =
+                Box::new(move |s: &str, reason: bool| -> Result<(), AppError> {
+                    if s.is_empty() {
+                        return Ok(());
+                    }
+                    if reason {
+                        emit_thinking.push_str(s);
+                    } else {
+                        emit_text.push_str(s);
+                    }
+                    Ok(())
+                });
+            let result = api
+                .complete_with_cancel(&mut input, &id, emit, cancel_task)
+                .await
+                .map(|output| final_reply(output, &text, &thinking))
+                .map_err(complete_error);
+            let _ = tx.send(result);
+        });
+        match rx.await {
+            Ok(Ok(reply)) => Ok(Response::new(reply)),
+            Ok(Err(status)) => Err(status),
+            Err(_) => Err(Status::cancelled("context canceled")),
+        }
+    }
+
+    async fn predict_stream(
+        &self,
+        request: Request<proto::PredictOptions>,
+    ) -> Result<Response<Self::PredictStreamStream>, Status> {
+        let options = request.into_inner();
+        let cancel = Cancellation::new();
+        let guard_cancel = CancelOnDrop::new(cancel.clone());
+        let shutdown_link = link_shutdown(&self.shutdown, &cancel);
+        let guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Status::cancelled("context canceled")),
+            guard = self.current.clone().read_owned() => guard,
+        };
+        let api = Self::model(&guard, &options.model_identity)?.clone();
+        let permit = api
+            .engine()
+            .admit()
+            .map_err(|err| Status::resource_exhausted(err.to_string()))?;
+        let mut input = predict_request(&options, api.model()).map_err(Status::invalid_argument)?;
+        let id = next_completion_id();
+        let (tx, mut rx) = mpsc::channel::<Result<proto::Reply, Status>>(4);
+        let pending_replies: Arc<Mutex<Vec<proto::Reply>>> = Arc::new(Mutex::new(Vec::new()));
+        let emit_pending = pending_replies.clone();
+        let tx_flush = tx.clone();
+        let cancel_task = cancel.clone();
+        let cancel_flush = cancel.clone();
+        let shutdown_flush = self.shutdown.clone();
+        let pending_flush = pending_replies.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            let _permit = permit;
             let emit: Box<dyn FnMut(&str, bool) -> Result<(), AppError> + Send + '_> =
                 Box::new(move |s: &str, reason: bool| -> Result<(), AppError> {
                     if s.is_empty() {
@@ -482,14 +742,37 @@ impl BackendService for Backend {
                         chat_deltas: vec![delta],
                         ..Default::default()
                     };
-                    if emit_tx.send(Ok(reply)).is_err() {
-                        emit_cancel.cancel();
-                        return Err(AppError::Canceled);
-                    }
+                    emit_pending
+                        .lock()
+                        .map_err(|_| AppError::other("stream buffer lock poisoned"))?
+                        .push(reply);
                     Ok(())
                 });
             let result = api
-                .complete_with_cancel(&mut input, &id, emit, cancel)
+                .complete_with_flush(&mut input, &id, emit, cancel_task, || {
+                    let drained = match pending_flush.lock() {
+                        Ok(mut pending) => std::mem::take(&mut *pending),
+                        Err(_) => Vec::new(),
+                    };
+                    let tx_inner = tx_flush.clone();
+                    let cancel_inner = cancel_flush.clone();
+                    let shutdown_inner = shutdown_flush.clone();
+                    async move {
+                        for reply in drained {
+                            tokio::select! {
+                                biased;
+                                _ = shutdown_inner.cancelled() => return Err(AppError::unavailable()),
+                                _ = cancel_inner.cancelled() => return Err(AppError::Canceled),
+                                res = tx_inner.send(Ok(reply)) => {
+                                    if res.is_err() {
+                                        return Err(AppError::Canceled);
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    }
+                })
                 .await;
             match result {
                 Ok(output) => {
@@ -500,52 +783,71 @@ impl BackendService for Backend {
                             chat_deltas: last.chat_deltas.clone(),
                             ..Default::default()
                         };
-                        if tx.send(Ok(first)).is_err() {
+                        if tx.send(Ok(first)).await.is_err() {
                             return;
                         }
                     }
                     let mut final_reply = last;
                     final_reply.chat_deltas.clear();
                     final_reply.message.clear();
-                    let _ = tx.send(Ok(final_reply));
+                    let _ = tx.send(Ok(final_reply)).await;
                 }
                 Err(err) => {
-                    let _ = tx.send(Err(complete_error(err)));
+                    let _ = tx.send(Err(complete_error(err))).await;
                 }
             }
         });
-        Ok(Response::new(UnboundedReceiverStream::new(rx)))
+        match rx.recv().await {
+            Some(Err(status)) => Err(status),
+            Some(Ok(first)) => Ok(Response::new(PredictStreamBody {
+                rx,
+                _guard: guard_cancel,
+                _shutdown_link: shutdown_link,
+                first: Some(Ok(first)),
+            })),
+            None => Err(Status::cancelled("context canceled")),
+        }
     }
 
     async fn embedding(
         &self,
         _request: tonic::Request<crate::proto::PredictOptions>,
     ) -> std::result::Result<tonic::Response<crate::proto::EmbeddingResult>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method Embedding not implemented",
+        ))
     }
     async fn generate_image(
         &self,
         _request: tonic::Request<crate::proto::GenerateImageRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::Result>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method GenerateImage not implemented",
+        ))
     }
     async fn upscale_image(
         &self,
         _request: tonic::Request<crate::proto::UpscaleImageRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::Result>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method UpscaleImage not implemented",
+        ))
     }
     async fn generate_video(
         &self,
         _request: tonic::Request<crate::proto::GenerateVideoRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::Result>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method GenerateVideo not implemented",
+        ))
     }
     async fn generate3_d(
         &self,
         _request: tonic::Request<crate::proto::Generate3DRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::Result>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method Generate3D not implemented",
+        ))
     }
     type MotionStreamStream =
         tokio_stream::wrappers::ReceiverStream<Result<crate::proto::MotionResponse, tonic::Status>>;
@@ -553,19 +855,25 @@ impl BackendService for Backend {
         &self,
         _request: tonic::Request<tonic::Streaming<crate::proto::MotionRequest>>,
     ) -> std::result::Result<tonic::Response<Self::MotionStreamStream>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method MotionStream not implemented",
+        ))
     }
     async fn animate3_d(
         &self,
         _request: tonic::Request<crate::proto::Animate3DRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::Result>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method Animate3D not implemented",
+        ))
     }
     async fn audio_transcription(
         &self,
         _request: tonic::Request<crate::proto::TranscriptRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::TranscriptResult>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method AudioTranscription not implemented",
+        ))
     }
     type AudioTranscriptionStreamStream = tokio_stream::wrappers::ReceiverStream<
         Result<crate::proto::TranscriptStreamResponse, tonic::Status>,
@@ -575,7 +883,9 @@ impl BackendService for Backend {
         _request: tonic::Request<crate::proto::TranscriptRequest>,
     ) -> std::result::Result<tonic::Response<Self::AudioTranscriptionStreamStream>, tonic::Status>
     {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method AudioTranscriptionStream not implemented",
+        ))
     }
     type AudioTranscriptionLiveStream = tokio_stream::wrappers::ReceiverStream<
         Result<crate::proto::TranscriptLiveResponse, tonic::Status>,
@@ -585,13 +895,15 @@ impl BackendService for Backend {
         _request: tonic::Request<tonic::Streaming<crate::proto::TranscriptLiveRequest>>,
     ) -> std::result::Result<tonic::Response<Self::AudioTranscriptionLiveStream>, tonic::Status>
     {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method AudioTranscriptionLive not implemented",
+        ))
     }
     async fn tts(
         &self,
         _request: tonic::Request<crate::proto::TtsRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::Result>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented("method TTS not implemented"))
     }
     type TTSStreamStream =
         tokio_stream::wrappers::ReceiverStream<Result<crate::proto::Reply, tonic::Status>>;
@@ -599,7 +911,9 @@ impl BackendService for Backend {
         &self,
         _request: tonic::Request<crate::proto::TtsRequest>,
     ) -> std::result::Result<tonic::Response<Self::TTSStreamStream>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method TTSStream not implemented",
+        ))
     }
     type TTSLiveStream =
         tokio_stream::wrappers::ReceiverStream<Result<crate::proto::Reply, tonic::Status>>;
@@ -607,164 +921,210 @@ impl BackendService for Backend {
         &self,
         _request: tonic::Request<tonic::Streaming<crate::proto::TtsRequest>>,
     ) -> std::result::Result<tonic::Response<Self::TTSLiveStream>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method TTSLive not implemented",
+        ))
     }
     async fn sound_generation(
         &self,
         _request: tonic::Request<crate::proto::SoundGenerationRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::Result>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method SoundGeneration not implemented",
+        ))
     }
     async fn load_progress(
         &self,
         _request: tonic::Request<crate::proto::HealthMessage>,
     ) -> std::result::Result<tonic::Response<crate::proto::LoadProgressResponse>, tonic::Status>
     {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method LoadProgress not implemented",
+        ))
     }
     async fn detect(
         &self,
         _request: tonic::Request<crate::proto::DetectOptions>,
     ) -> std::result::Result<tonic::Response<crate::proto::DetectResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method Detect not implemented",
+        ))
     }
     async fn sound_detection(
         &self,
         _request: tonic::Request<crate::proto::SoundDetectionRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::SoundDetectionResponse>, tonic::Status>
     {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method SoundDetection not implemented",
+        ))
     }
     async fn depth(
         &self,
         _request: tonic::Request<crate::proto::DepthRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::DepthResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented("method Depth not implemented"))
     }
     async fn forecast(
         &self,
         _request: tonic::Request<crate::proto::ForecastRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::ForecastResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method Forecast not implemented",
+        ))
     }
     async fn face_verify(
         &self,
         _request: tonic::Request<crate::proto::FaceVerifyRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::FaceVerifyResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method FaceVerify not implemented",
+        ))
     }
     async fn face_analyze(
         &self,
         _request: tonic::Request<crate::proto::FaceAnalyzeRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::FaceAnalyzeResponse>, tonic::Status>
     {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method FaceAnalyze not implemented",
+        ))
     }
     async fn voice_verify(
         &self,
         _request: tonic::Request<crate::proto::VoiceVerifyRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::VoiceVerifyResponse>, tonic::Status>
     {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method VoiceVerify not implemented",
+        ))
     }
     async fn voice_analyze(
         &self,
         _request: tonic::Request<crate::proto::VoiceAnalyzeRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::VoiceAnalyzeResponse>, tonic::Status>
     {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method VoiceAnalyze not implemented",
+        ))
     }
     async fn voice_embed(
         &self,
         _request: tonic::Request<crate::proto::VoiceEmbedRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::VoiceEmbedResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method VoiceEmbed not implemented",
+        ))
     }
     async fn stores_set(
         &self,
         _request: tonic::Request<crate::proto::StoresSetOptions>,
     ) -> std::result::Result<tonic::Response<crate::proto::Result>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method StoresSet not implemented",
+        ))
     }
     async fn stores_delete(
         &self,
         _request: tonic::Request<crate::proto::StoresDeleteOptions>,
     ) -> std::result::Result<tonic::Response<crate::proto::Result>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method StoresDelete not implemented",
+        ))
     }
     async fn stores_get(
         &self,
         _request: tonic::Request<crate::proto::StoresGetOptions>,
     ) -> std::result::Result<tonic::Response<crate::proto::StoresGetResult>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method StoresGet not implemented",
+        ))
     }
     async fn stores_find(
         &self,
         _request: tonic::Request<crate::proto::StoresFindOptions>,
     ) -> std::result::Result<tonic::Response<crate::proto::StoresFindResult>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method StoresFind not implemented",
+        ))
     }
     async fn rerank(
         &self,
         _request: tonic::Request<crate::proto::RerankRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::RerankResult>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method Rerank not implemented",
+        ))
     }
     async fn token_classify(
         &self,
         _request: tonic::Request<crate::proto::TokenClassifyRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::TokenClassifyResponse>, tonic::Status>
     {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method TokenClassify not implemented",
+        ))
     }
     async fn score(
         &self,
         _request: tonic::Request<crate::proto::ScoreRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::ScoreResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented("method Score not implemented"))
     }
     async fn get_metrics(
         &self,
         _request: tonic::Request<crate::proto::MetricsRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::MetricsResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method GetMetrics not implemented",
+        ))
     }
     async fn slot_cache(
         &self,
         _request: tonic::Request<crate::proto::SlotCacheRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::SlotCacheResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method SlotCache not implemented",
+        ))
     }
     async fn vad(
         &self,
         _request: tonic::Request<crate::proto::VadRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::VadResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented("method VAD not implemented"))
     }
     async fn diarize(
         &self,
         _request: tonic::Request<crate::proto::DiarizeRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::DiarizeResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method Diarize not implemented",
+        ))
     }
     async fn audio_encode(
         &self,
         _request: tonic::Request<crate::proto::AudioEncodeRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::AudioEncodeResult>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method AudioEncode not implemented",
+        ))
     }
     async fn audio_decode(
         &self,
         _request: tonic::Request<crate::proto::AudioDecodeRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::AudioDecodeResult>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method AudioDecode not implemented",
+        ))
     }
     async fn audio_transform(
         &self,
         _request: tonic::Request<crate::proto::AudioTransformRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::AudioTransformResult>, tonic::Status>
     {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method AudioTransform not implemented",
+        ))
     }
     type AudioTransformStreamStream = tokio_stream::wrappers::ReceiverStream<
         Result<crate::proto::AudioTransformFrameResponse, tonic::Status>,
@@ -773,7 +1133,9 @@ impl BackendService for Backend {
         &self,
         _request: tonic::Request<tonic::Streaming<crate::proto::AudioTransformFrameRequest>>,
     ) -> std::result::Result<tonic::Response<Self::AudioTransformStreamStream>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method AudioTransformStream not implemented",
+        ))
     }
     type AudioToAudioStreamStream = tokio_stream::wrappers::ReceiverStream<
         Result<crate::proto::AudioToAudioResponse, tonic::Status>,
@@ -782,20 +1144,26 @@ impl BackendService for Backend {
         &self,
         _request: tonic::Request<tonic::Streaming<crate::proto::AudioToAudioRequest>>,
     ) -> std::result::Result<tonic::Response<Self::AudioToAudioStreamStream>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method AudioToAudioStream not implemented",
+        ))
     }
     async fn model_metadata(
         &self,
         _request: tonic::Request<crate::proto::ModelOptions>,
     ) -> std::result::Result<tonic::Response<crate::proto::ModelMetadataResponse>, tonic::Status>
     {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method ModelMetadata not implemented",
+        ))
     }
     async fn start_fine_tune(
         &self,
         _request: tonic::Request<crate::proto::FineTuneRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::FineTuneJobResult>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method StartFineTune not implemented",
+        ))
     }
     type FineTuneProgressStream = tokio_stream::wrappers::ReceiverStream<
         Result<crate::proto::FineTuneProgressUpdate, tonic::Status>,
@@ -804,33 +1172,43 @@ impl BackendService for Backend {
         &self,
         _request: tonic::Request<crate::proto::FineTuneProgressRequest>,
     ) -> std::result::Result<tonic::Response<Self::FineTuneProgressStream>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method FineTuneProgress not implemented",
+        ))
     }
     async fn stop_fine_tune(
         &self,
         _request: tonic::Request<crate::proto::FineTuneStopRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::Result>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method StopFineTune not implemented",
+        ))
     }
     async fn list_checkpoints(
         &self,
         _request: tonic::Request<crate::proto::ListCheckpointsRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::ListCheckpointsResponse>, tonic::Status>
     {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method ListCheckpoints not implemented",
+        ))
     }
     async fn export_model(
         &self,
         _request: tonic::Request<crate::proto::ExportModelRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::Result>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method ExportModel not implemented",
+        ))
     }
     async fn start_quantization(
         &self,
         _request: tonic::Request<crate::proto::QuantizationRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::QuantizationJobResult>, tonic::Status>
     {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method StartQuantization not implemented",
+        ))
     }
     type QuantizationProgressStream = tokio_stream::wrappers::ReceiverStream<
         Result<crate::proto::QuantizationProgressUpdate, tonic::Status>,
@@ -839,13 +1217,17 @@ impl BackendService for Backend {
         &self,
         _request: tonic::Request<crate::proto::QuantizationProgressRequest>,
     ) -> std::result::Result<tonic::Response<Self::QuantizationProgressStream>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method QuantizationProgress not implemented",
+        ))
     }
     async fn stop_quantization(
         &self,
         _request: tonic::Request<crate::proto::QuantizationStopRequest>,
     ) -> std::result::Result<tonic::Response<crate::proto::Result>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method StopQuantization not implemented",
+        ))
     }
     type ForwardStream =
         tokio_stream::wrappers::ReceiverStream<Result<crate::proto::ForwardReply, tonic::Status>>;
@@ -853,6 +1235,8 @@ impl BackendService for Backend {
         &self,
         _request: tonic::Request<tonic::Streaming<crate::proto::ForwardRequest>>,
     ) -> std::result::Result<tonic::Response<Self::ForwardStream>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not implemented"))
+        Err(tonic::Status::unimplemented(
+            "method Forward not implemented",
+        ))
     }
 }

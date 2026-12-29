@@ -1,25 +1,24 @@
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{header, StatusCode};
-use axum::middleware;
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
 use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio_stream::Stream;
-use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::cancel::{CancelOnDrop, Cancellation};
-use crate::config::{request_limit, Config};
-use crate::engine::{Engine, GenerationEvent, GenerationResult, QueuePermit};
+use crate::config::{request_limit, rewrite_unknown_field_error, Config};
+use crate::engine::{Engine, GenerationResult, QueuePermit, TokenDecision};
 use crate::error::AppError;
 use crate::tokenizer::Tokenizer;
 use crate::tools::{CompletionOutput, EmitCallback};
@@ -65,21 +64,13 @@ impl Api {
     }
 
     pub fn routes(self: &Arc<Self>) -> Router {
-        let posts = Router::new()
+        Router::new()
             .route("/v1/chat/completions", post(chat))
             .route("/tokenize", post(tokenize))
             .route("/detokenize", post(detokenize))
-            .layer(RequestBodyLimitLayer::new(
-                request_limit(self.body_limit) as usize
-            ))
-            .layer(middleware::map_response(rewrite_limit_response));
-        let gets = Router::new()
             .route("/health", get(health))
             .route("/stats", get(stats))
-            .route("/v1/models", get(models));
-        Router::new()
-            .merge(posts)
-            .merge(gets)
+            .route("/v1/models", get(models))
             .layer(TraceLayer::new_for_http())
             .with_state(self.clone())
     }
@@ -113,19 +104,55 @@ impl Api {
         emit: EmitCallback<'_>,
         cancel: Cancellation,
     ) -> Result<CompleteOutput, AppError> {
+        self.complete_with_flush(input, id, emit, cancel, || async { Ok(()) })
+            .await
+    }
+
+    pub async fn complete_with_flush<F, Fut>(
+        &self,
+        input: &mut ChatRequest,
+        id: &str,
+        emit: EmitCallback<'_>,
+        cancel: Cancellation,
+        mut flush: F,
+    ) -> Result<CompleteOutput, AppError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<(), AppError>>,
+    {
+        let shutdown = self.engine.shutdown_token();
         let prep_permit = self.acquire_prep(&cancel).await?;
         let reserve = input.max_tokens.unwrap_or(1);
         let max_context = self.engine.max_context();
         let limit = (max_context - reserve) as isize;
-        let _cleanup = self.vision.encode_images(input, limit).await?;
+        self.vision.set_timeout(self.engine.progress_timeout());
+        let _cleanup = self
+            .vision
+            .encode_images_with_cancel(input, limit, &cancel, &shutdown)
+            .await?;
+        let tok_cancel = || cancel.is_cancelled() || shutdown.is_cancelled();
         let ids = if let Some(raw_prompt) = input.raw_prompt.as_deref() {
             let mut ids = Vec::new();
             self.tok
-                .encode_text(&mut ids, raw_prompt, limit, &|| cancel.is_cancelled())?;
+                .encode_text(&mut ids, raw_prompt, limit, &tok_cancel)
+                .map_err(|err| {
+                    if err.is_canceled() && shutdown.is_cancelled() {
+                        AppError::unavailable()
+                    } else {
+                        err
+                    }
+                })?;
             ids
         } else {
             self.tok
-                .request_prompt(input, limit, &|| cancel.is_cancelled())?
+                .request_prompt(input, limit, &tok_cancel)
+                .map_err(|err| {
+                    if err.is_canceled() && shutdown.is_cancelled() {
+                        AppError::unavailable()
+                    } else {
+                        err
+                    }
+                })?
         };
         let n = if let Some(max_tokens) = input.max_tokens {
             max_tokens
@@ -157,42 +184,56 @@ impl Api {
         );
         drop(prep_permit);
         let lane = self.engine.acquire_lane(&cancel).await?;
-        let generation = self
+        let mut generation = self
             .engine
-            .start_generation(command, lane, cancel.clone())?;
-        let mut events = generation.events;
+            .start_generation_sync(command, lane, cancel.clone())?;
+        let mut stopped = false;
         let mut output_err: Option<AppError> = None;
-        loop {
-            match events.recv().await {
-                Some(GenerationEvent::Token(id)) => {
-                    if output_err.is_none() {
-                        match output.accept(id as i64) {
-                            Ok(true) => generation.stop.cancel(),
-                            Ok(false) => {}
-                            Err(err) => {
-                                output_err = Some(err);
-                                generation.cancel.cancel();
-                            }
-                        }
-                    }
-                }
-                Some(GenerationEvent::Finished(Ok(result))) => {
-                    if let Some(err) = output_err {
-                        return Err(err);
-                    }
-                    let mut result = result;
-                    result.finish = output.finish(&result.finish)?;
-                    let tool_calls = output.into_calls();
-                    return Ok(CompleteOutput { result, tool_calls });
-                }
-                Some(GenerationEvent::Finished(Err(err))) => {
-                    return Err(match output_err {
-                        Some(output_err) => output_err,
-                        None => self.map_generation_error(err),
-                    });
-                }
-                None => return Err(AppError::unavailable()),
+        while let Some(token_id) = generation.events.recv().await {
+            if stopped {
+                let _ = generation.ack.send(TokenDecision::Stop).await;
+                continue;
             }
+            match output.accept(token_id) {
+                Ok(should_stop) => {
+                    if let Err(err) = flush().await {
+                        stopped = true;
+                        output_err = Some(err.clone());
+                        let _ = generation.ack.send(TokenDecision::Error(err)).await;
+                        continue;
+                    }
+                    if should_stop {
+                        stopped = true;
+                        let _ = generation.ack.send(TokenDecision::Stop).await;
+                    } else {
+                        let _ = generation.ack.send(TokenDecision::Continue).await;
+                    }
+                }
+                Err(err) => {
+                    stopped = true;
+                    output_err = Some(err.clone());
+                    let _ = generation.ack.send(TokenDecision::Error(err)).await;
+                }
+            }
+        }
+        match generation.finished.await {
+            Ok(Ok(mut result)) => {
+                if let Some(err) = output_err {
+                    return Err(err);
+                }
+                result.finish = output.finish(&result.finish)?;
+                flush().await?;
+                let tool_calls = output.into_calls();
+                Ok(CompleteOutput { result, tool_calls })
+            }
+            Ok(Err(err)) => Err(match output_err {
+                Some(output_err) => output_err,
+                None => self.map_generation_error(err),
+            }),
+            Err(_) => Err(match output_err {
+                Some(output_err) => output_err,
+                None => AppError::unavailable(),
+            }),
         }
     }
 
@@ -206,10 +247,10 @@ impl Api {
     }
 
     fn map_generation_error(&self, err: AppError) -> AppError {
-        if err.is_canceled() || err.is_stalled() {
-            return err;
-        }
-        if err.is_unavailable() || !self.engine.healthy() {
+        if self.engine.shutdown_token().is_cancelled() {
+            if err.is_stalled() {
+                return err;
+            }
             return AppError::unavailable();
         }
         err
@@ -218,17 +259,6 @@ impl Api {
     pub async fn close(&self) {
         self.vision.close().await;
     }
-}
-
-async fn rewrite_limit_response(response: Response) -> Response {
-    if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "http: request body too large",
-        );
-    }
-    response
 }
 
 fn json_response<T: serde::Serialize>(status: StatusCode, value: &T) -> Response {
@@ -287,10 +317,10 @@ fn chat_error_response(err: &AppError) -> Response {
     }
 }
 
-async fn read_body(body: Body) -> Result<Bytes, String> {
-    match axum::body::to_bytes(body, usize::MAX).await {
-        Ok(bytes) => Ok(bytes),
-        Err(err) => {
+async fn read_body(body: Body, limit: usize) -> Result<Bytes, String> {
+    match tokio::time::timeout(Duration::from_secs(30), axum::body::to_bytes(body, limit)).await {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(err)) => {
             let message = err.to_string();
             if message.contains("length limit exceeded") || message.contains("body too large") {
                 Err("http: request body too large".to_string())
@@ -298,6 +328,7 @@ async fn read_body(body: Body) -> Result<Bytes, String> {
                 Err(message)
             }
         }
+        Err(_) => Err("i/o timeout".to_string()),
     }
 }
 
@@ -307,12 +338,7 @@ fn parse_single<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, String
         Ok(value) => return Ok(value),
         Err(message) => message,
     };
-    if let Some(rest) = message.strip_prefix("unknown field `") {
-        if let Some(end) = rest.find('`') {
-            return Err(format!("json: unknown field \"{}\"", &rest[..end]));
-        }
-    }
-    Err(message)
+    Err(rewrite_unknown_field_error(&message).unwrap_or(message))
 }
 
 #[derive(Deserialize)]
@@ -326,7 +352,7 @@ struct TokenizeRequest {
 #[serde(deny_unknown_fields)]
 struct DetokenizeRequest {
     #[serde(default)]
-    tokens: Option<Vec<i64>>,
+    tokens: Option<Vec<Option<i64>>>,
 }
 
 async fn health(State(api): State<Arc<Api>>) -> Response {
@@ -359,48 +385,81 @@ async fn models(State(api): State<Arc<Api>>) -> Response {
 }
 
 async fn tokenize(State(api): State<Arc<Api>>, request: Request) -> Response {
-    let bytes = match read_body(request.into_body()).await {
+    let bytes = match read_body(request.into_body(), request_limit(api.body_limit) as usize).await {
         Ok(bytes) => bytes,
         Err(message) => {
             return error_response(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
         }
     };
-    let request: TokenizeRequest = match parse_single(&bytes) {
+    let request: Option<TokenizeRequest> = match parse_single(&bytes) {
         Ok(request) => request,
         Err(message) => {
             return error_response(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
         }
     };
-    let content = request.content.unwrap_or_default();
+    let content = request
+        .and_then(|request| request.content)
+        .unwrap_or_default();
     let limit = api.engine.max_context() as isize;
-    let mut ids = Vec::new();
-    match api.tok.encode_text(&mut ids, &content, limit, &|| false) {
-        Ok(()) => {
+    let tok = api.tok.clone();
+    let cancel = Cancellation::new();
+    let _guard = CancelOnDrop::new(cancel.clone());
+    let shutdown = api.engine.shutdown_token();
+    let cancel_task = cancel.clone();
+    let shutdown_task = shutdown.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let mut ids = Vec::new();
+        tok.encode_text(&mut ids, &content, limit, &|| {
+            cancel_task.is_cancelled() || shutdown_task.is_cancelled()
+        })
+        .map(|()| ids)
+    })
+    .await;
+    match result {
+        Ok(Ok(ids)) => {
             let body = serde_json::json!({"tokens": ids, "count": ids.len()});
             json_response(StatusCode::OK, &body)
         }
-        Err(err) => error_response(
+        Ok(Err(err)) if err.is_canceled() => {
+            if shutdown.is_cancelled() {
+                chat_error_response(&AppError::unavailable())
+            } else {
+                empty_response()
+            }
+        }
+        Ok(Err(err)) => error_response(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
+            &err.to_string(),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "engine_error",
             &err.to_string(),
         ),
     }
 }
 
 async fn detokenize(State(api): State<Arc<Api>>, request: Request) -> Response {
-    let bytes = match read_body(request.into_body()).await {
+    let bytes = match read_body(request.into_body(), request_limit(api.body_limit) as usize).await {
         Ok(bytes) => bytes,
         Err(message) => {
             return error_response(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
         }
     };
-    let request: DetokenizeRequest = match parse_single(&bytes) {
+    let request: Option<DetokenizeRequest> = match parse_single(&bytes) {
         Ok(request) => request,
         Err(message) => {
             return error_response(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
         }
     };
-    match api.tok.decode_ids(&request.tokens.unwrap_or_default()) {
+    let ids: Vec<i64> = request
+        .and_then(|request| request.tokens)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|token| token.unwrap_or(0))
+        .collect();
+    match api.tok.decode_ids(&ids) {
         Ok(content) => {
             let body = serde_json::json!({"content": content});
             json_response(StatusCode::OK, &body)
@@ -418,7 +477,7 @@ async fn chat(State(api): State<Arc<Api>>, request: Request) -> Response {
         Ok(permit) => permit,
         Err(err) => return chat_error_response(&err),
     };
-    let bytes = match read_body(request.into_body()).await {
+    let bytes = match read_body(request.into_body(), request_limit(api.body_limit) as usize).await {
         Ok(bytes) => bytes,
         Err(message) => {
             return error_response(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
@@ -538,8 +597,10 @@ enum StreamMessage {
     Cancelled,
 }
 
+const SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
 struct SseStream {
-    rx: mpsc::UnboundedReceiver<StreamMessage>,
+    rx: mpsc::Receiver<StreamMessage>,
     _guard: CancelOnDrop,
     first: Option<Bytes>,
 }
@@ -565,6 +626,24 @@ impl Stream for SseStream {
     }
 }
 
+async fn send_stream_message(
+    tx: &mpsc::Sender<StreamMessage>,
+    msg: StreamMessage,
+    cancel: &Cancellation,
+    shutdown: &Cancellation,
+) -> Result<(), AppError> {
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => Err(AppError::unavailable()),
+        _ = cancel.cancelled() => Err(AppError::Canceled),
+        result = tokio::time::timeout(SSE_WRITE_TIMEOUT, tx.send(msg)) => match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(AppError::Canceled),
+            Err(_) => Err(AppError::other("write timeout")),
+        }
+    }
+}
+
 async fn start_stream_chat(
     api: Arc<Api>,
     mut input: ChatRequest,
@@ -575,52 +654,109 @@ async fn start_stream_chat(
 ) -> Response {
     let cancel = Cancellation::new();
     let guard = CancelOnDrop::new(cancel.clone());
-    let (msg_tx, mut msg_rx) = mpsc::unbounded_channel::<StreamMessage>();
+    let shutdown = api.engine.shutdown_token();
+    let (msg_tx, mut msg_rx) = mpsc::channel::<StreamMessage>(4);
     let started = Arc::new(AtomicBool::new(false));
+    let pending_msgs: Arc<Mutex<Vec<StreamMessage>>> = Arc::new(Mutex::new(Vec::new()));
     let started_emit = started.clone();
-    let tx_emit = msg_tx.clone();
+    let pending_emit = pending_msgs.clone();
     let id_emit = id.clone();
     let model_emit = model.clone();
     let emit = Box::new(move |text: &str, thinking: bool| -> Result<(), AppError> {
+        let mut pending = pending_emit
+            .lock()
+            .map_err(|_| AppError::other("stream buffer lock poisoned"))?;
         if !started_emit.swap(true, Ordering::SeqCst) {
-            let _ = tx_emit.send(StreamMessage::Started);
+            pending.push(StreamMessage::Started);
             let role = role_chunk_event(&id_emit, created, &model_emit);
-            if tx_emit
-                .send(StreamMessage::Chunk(Bytes::from(role)))
-                .is_err()
-            {
-                return Err(AppError::Canceled);
-            }
+            pending.push(StreamMessage::Chunk(Bytes::from(role)));
         }
         let event = delta_event(&id_emit, created, &model_emit, text, thinking);
-        tx_emit
-            .send(StreamMessage::Chunk(Bytes::from(event)))
-            .map_err(|_| AppError::Canceled)
+        pending.push(StreamMessage::Chunk(Bytes::from(event)));
+        Ok(())
     });
     let cancel_task = cancel.clone();
     let cancel_check = cancel.clone();
     let started_task = started.clone();
     let tx_task = msg_tx.clone();
+    let tx_flush = msg_tx.clone();
+    let cancel_flush = cancel.clone();
+    let shutdown_flush = shutdown.clone();
+    let pending_flush = pending_msgs.clone();
     let id_task = id.clone();
     let model_task = model.clone();
     tokio::spawn(async move {
         let _permit = permit;
         let result = api
-            .complete_with_cancel(&mut input, &id_task, emit, cancel_task)
+            .complete_with_flush(&mut input, &id_task, emit, cancel_task, || {
+                let drained = match pending_flush.lock() {
+                    Ok(mut pending) => std::mem::take(&mut *pending),
+                    Err(_) => Vec::new(),
+                };
+                let tx_inner = tx_flush.clone();
+                let cancel_inner = cancel_flush.clone();
+                let shutdown_inner = shutdown_flush.clone();
+                async move {
+                    for msg in drained {
+                        send_stream_message(&tx_inner, msg, &cancel_inner, &shutdown_inner).await?;
+                    }
+                    Ok(())
+                }
+            })
             .await;
         match result {
             Ok(output) => {
                 if !started_task.swap(true, Ordering::SeqCst) {
-                    let _ = tx_task.send(StreamMessage::Started);
+                    if send_stream_message(
+                        &tx_task,
+                        StreamMessage::Started,
+                        &cancel_check,
+                        &shutdown,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return;
+                    }
                     let role = role_chunk_event(&id_task, created, &model_task);
-                    let _ = tx_task.send(StreamMessage::Chunk(Bytes::from(role)));
+                    if send_stream_message(
+                        &tx_task,
+                        StreamMessage::Chunk(Bytes::from(role)),
+                        &cancel_check,
+                        &shutdown,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return;
+                    }
                 }
                 for (index, call) in output.tool_calls.iter().enumerate() {
                     let event = tool_call_event(&id_task, created, &model_task, index, call);
-                    let _ = tx_task.send(StreamMessage::Chunk(Bytes::from(event)));
+                    if send_stream_message(
+                        &tx_task,
+                        StreamMessage::Chunk(Bytes::from(event)),
+                        &cancel_check,
+                        &shutdown,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return;
+                    }
                 }
                 let finish = finish_event(&id_task, created, &model_task, &output.result.finish);
-                let _ = tx_task.send(StreamMessage::Chunk(Bytes::from(finish)));
+                if send_stream_message(
+                    &tx_task,
+                    StreamMessage::Chunk(Bytes::from(finish)),
+                    &cancel_check,
+                    &shutdown,
+                )
+                .await
+                .is_err()
+                {
+                    return;
+                }
                 if input.stream_options.include_usage {
                     let usage = Usage {
                         prompt_tokens: output.result.prompt_tokens,
@@ -628,22 +764,48 @@ async fn start_stream_chat(
                         total_tokens: output.result.prompt_tokens + output.result.tokens,
                     };
                     let event = usage_event(&id_task, created, &model_task, &usage);
-                    let _ = tx_task.send(StreamMessage::Chunk(Bytes::from(event)));
+                    if send_stream_message(
+                        &tx_task,
+                        StreamMessage::Chunk(Bytes::from(event)),
+                        &cancel_check,
+                        &shutdown,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return;
+                    }
                 }
-                let _ = tx_task.send(StreamMessage::Chunk(Bytes::from_static(
-                    b"data: [DONE]\n\n",
-                )));
+                let _ = send_stream_message(
+                    &tx_task,
+                    StreamMessage::Chunk(Bytes::from_static(b"data: [DONE]\n\n")),
+                    &cancel_check,
+                    &shutdown,
+                )
+                .await;
             }
             Err(err) => {
                 if started_task.load(Ordering::SeqCst) {
                     if !cancel_check.is_cancelled() && !err.is_canceled() {
                         let event = sse_error_event(&err);
-                        let _ = tx_task.send(StreamMessage::Chunk(Bytes::from(event)));
+                        let _ = tokio::time::timeout(
+                            SSE_WRITE_TIMEOUT,
+                            tx_task.send(StreamMessage::Chunk(Bytes::from(event))),
+                        )
+                        .await;
                     }
                 } else if cancel_check.is_cancelled() || err.is_canceled() {
-                    let _ = tx_task.send(StreamMessage::Cancelled);
+                    let _ = tokio::time::timeout(
+                        SSE_WRITE_TIMEOUT,
+                        tx_task.send(StreamMessage::Cancelled),
+                    )
+                    .await;
                 } else {
-                    let _ = tx_task.send(StreamMessage::Rejected(err));
+                    let _ = tokio::time::timeout(
+                        SSE_WRITE_TIMEOUT,
+                        tx_task.send(StreamMessage::Rejected(err)),
+                    )
+                    .await;
                 }
             }
         }

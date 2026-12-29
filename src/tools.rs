@@ -319,7 +319,7 @@ fn go_json_string(value: &str) -> String {
     out
 }
 
-fn go_quote(value: &str) -> String {
+pub(crate) fn go_quote(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
     for ch in value.chars() {
@@ -620,7 +620,8 @@ pub fn parse_call(
     let (name, args) = if body.starts_with('{') {
         let parsed: BTreeMap<String, Box<RawValue>> = serde_json::from_str(body)
             .map_err(|err| malformed_tool_call(body, &format!("invalid JSON: {err}")))?;
-        let name = json_field_string(&parsed, "name")?;
+        let name = json_field_string(&parsed, "name")
+            .map_err(|err| malformed_tool_call(body, &err.to_string()))?;
         let raw_arguments = lookup_case_insensitive(&parsed, "arguments").unwrap_or("");
         let args = parse_arguments(raw_arguments)?;
         (name, args)

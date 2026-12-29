@@ -10,18 +10,22 @@ use serde::Deserialize;
 
 use crate::profile_lock::ProfileLease;
 use crate::token_frequency::TokenFrequency;
-use crate::types::{ChatRequest, PenaltyDefaults, SamplingDefaults};
+use crate::types::{deserialize_null_default, ChatRequest, PenaltyDefaults, SamplingDefaults};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VisionConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub executable: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mmproj: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub args: Vec<String>,
-    #[serde(rename = "limit_images", default)]
+    #[serde(
+        rename = "limit_images",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub limit: i64,
     #[serde(skip)]
     pub disabled: bool,
@@ -30,11 +34,11 @@ pub struct VisionConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub executable: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub args: Vec<String>,
-    #[serde(rename = "cwd", default)]
+    #[serde(rename = "cwd", default, deserialize_with = "deserialize_null_default")]
     pub dir: String,
     #[serde(skip)]
     pub frequency: Option<Arc<TokenFrequency>>,
@@ -45,7 +49,7 @@ pub struct EngineConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub vision: VisionConfig,
     #[serde(skip)]
     pub family: String,
@@ -53,36 +57,74 @@ pub struct Config {
     pub default_penalties: Option<PenaltyDefaults>,
     #[serde(rename = "default_sampling", default)]
     pub default_sampling: Option<SamplingDefaults>,
-    #[serde(rename = "max_tokens", default)]
+    #[serde(
+        rename = "max_tokens",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub default_tokens: i64,
-    #[serde(rename = "max_request_bytes", default)]
+    #[serde(
+        rename = "max_request_bytes",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub body_limit: i64,
-    #[serde(rename = "adaptive_vocab", default)]
+    #[serde(
+        rename = "adaptive_vocab",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub adaptive_vocab: bool,
-    #[serde(rename = "data_dir", default)]
+    #[serde(
+        rename = "data_dir",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub data_dir: String,
-    #[serde(rename = "model_id", default)]
+    #[serde(
+        rename = "model_id",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub model: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub listen: String,
-    #[serde(rename = "tokenizer_gguf", default)]
+    #[serde(
+        rename = "tokenizer_gguf",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub tokenizer: String,
-    #[serde(rename = "progress_timeout_seconds", default)]
+    #[serde(
+        rename = "progress_timeout_seconds",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub progress_timeout: i64,
-    #[serde(rename = "startup_timeout_seconds", default)]
+    #[serde(
+        rename = "startup_timeout_seconds",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub start_time: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub engine: EngineConfig,
+}
+
+pub(crate) fn rewrite_unknown_field_error(message: &str) -> Option<String> {
+    let rest = message.strip_prefix("unknown field `")?;
+    let field = if let Some((field, _)) = rest.split_once("`, expected ") {
+        field
+    } else {
+        let end = rest.find('`')?;
+        &rest[..end]
+    };
+    Some(format!("json: unknown field \"{field}\""))
 }
 
 fn format_json_error(err: &serde_json::Error) -> String {
     let message = err.to_string();
-    if let Some(rest) = message.strip_prefix("unknown field `") {
-        if let Some(end) = rest.find('`') {
-            return format!("json: unknown field \"{}\"", &rest[..end]);
-        }
-    }
-    message
+    rewrite_unknown_field_error(&message).unwrap_or(message)
 }
 
 fn parse_config(data: &[u8]) -> Result<Config, String> {
@@ -101,39 +143,80 @@ fn parse_config(data: &[u8]) -> Result<Config, String> {
     }
 }
 
-fn is_loopback_listen(listen: &str) -> bool {
-    let host = if let Some(rest) = listen.strip_prefix('[') {
+pub fn parse_loopback_host_port(addr: &str) -> Result<(IpAddr, &str), String> {
+    let (host, port) = if let Some(rest) = addr.strip_prefix('[') {
         let Some(end) = rest.find(']') else {
-            return false;
+            return Err("missing ']' in address".to_string());
         };
         let (host, tail) = rest.split_at(end);
         let Some(port) = tail.strip_prefix("]:") else {
-            return false;
+            return Err("missing port in address".to_string());
         };
         if port.contains(':') || port.contains('[') || port.contains(']') {
-            return false;
+            return Err("too many colons in address".to_string());
         }
-        host
+        (host, port)
     } else {
-        let Some(index) = listen.rfind(':') else {
-            return false;
+        let Some(index) = addr.rfind(':') else {
+            return Err("missing port in address".to_string());
         };
-        let host = &listen[..index];
-        if host.contains(':') || host.contains('[') || host.contains(']') {
-            return false;
+        let host = &addr[..index];
+        let port = &addr[index + 1..];
+        if host.contains(':')
+            || host.contains('[')
+            || host.contains(']')
+            || port.contains('[')
+            || port.contains(']')
+        {
+            return Err("invalid host:port".to_string());
         }
-        host
+        (host, port)
     };
-    match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) => ip.is_loopback(),
-        Ok(IpAddr::V6(ip)) => {
-            ip.is_loopback()
-                || ip
+    let ip: IpAddr = host.parse().map_err(|_| "invalid IP address".to_string())?;
+    let loopback = match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6
                     .to_ipv4_mapped()
                     .is_some_and(|mapped| mapped.is_loopback())
         }
-        Err(_) => false,
+    };
+    if !loopback {
+        return Err("address is not loopback".to_string());
     }
+    let normalized = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        other => other,
+    };
+    Ok((normalized, port))
+}
+
+fn is_loopback_listen(listen: &str) -> bool {
+    parse_loopback_host_port(listen).is_ok()
+}
+
+pub async fn bind_loopback(addr: &str, err_msg: &str) -> Result<tokio::net::TcpListener, String> {
+    let (ip, port) = parse_loopback_host_port(addr).map_err(|_| err_msg.to_string())?;
+    let socket = if port.is_empty() {
+        std::net::SocketAddr::new(ip, 0)
+    } else if let Ok(port_num) = port.parse::<u16>() {
+        std::net::SocketAddr::new(ip, port_num)
+    } else {
+        let host_port = match ip {
+            IpAddr::V4(v4) => format!("{v4}:{port}"),
+            IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+        };
+        let mut resolved = tokio::net::lookup_host(host_port)
+            .await
+            .map_err(|err| err.to_string())?;
+        resolved
+            .next()
+            .ok_or_else(|| format!("unknown port {port}"))?
+    };
+    tokio::net::TcpListener::bind(socket)
+        .await
+        .map_err(|err| err.to_string())
 }
 
 fn normalize_components(path: &Path) -> PathBuf {
