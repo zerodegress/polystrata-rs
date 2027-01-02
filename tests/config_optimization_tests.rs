@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
-const ENV_NAMES: [&str; 8] = [
+const ENV_NAMES: [&str; 10] = [
     "POLYSTRATA_DATA_DIR",
     "LOCALAI_DATA_PATH",
     "XDG_STATE_HOME",
@@ -31,6 +31,8 @@ const ENV_NAMES: [&str; 8] = [
     "STRATA_QWEN4_DRAFT_HEAD2",
     "STRATA_QWEN4_DRAFT_VOCAB_FILE",
     "STRATA_POLY_DF2_VOCAB",
+    "STRATA_POLY_DMTP_DIR",
+    "STRATA_POLY_DRAFT_SCREEN",
 ];
 
 struct EnvGuard {
@@ -805,6 +807,32 @@ fn draft_discovery_rules() {
     env.set("STRATA_QWEN4_DRAFT_HEAD2", "10");
     assert!(!draft_discovery_allowed(&enabled));
     env.set("STRATA_QWEN4_DRAFT_HEAD2", "0");
+    assert!(draft_discovery_allowed(&enabled));
+    for extra in [
+        vec!["--dmtp"],
+        vec!["--dmtp", "draft"],
+        vec!["--draft-screen"],
+    ] {
+        let mut args = enabled.clone();
+        args.extend(extra.into_iter().map(str::to_string));
+        assert!(!draft_discovery_allowed(&args));
+    }
+    env.set("STRATA_POLY_DMTP_DIR", "dmtp");
+    assert!(!draft_discovery_allowed(&enabled));
+    env.set("STRATA_POLY_DMTP_DIR", "");
+    assert!(draft_discovery_allowed(&enabled));
+    env.clear("STRATA_POLY_DMTP_DIR");
+    assert!(draft_discovery_allowed(&enabled));
+    for value in ["1", "on", "TRUE", "yes"] {
+        env.set("STRATA_POLY_DRAFT_SCREEN", value);
+        assert!(!draft_discovery_allowed(&enabled), "{value}");
+        env.clear("STRATA_POLY_DRAFT_SCREEN");
+    }
+    for value in ["0", "off", "false", "no", ""] {
+        env.set("STRATA_POLY_DRAFT_SCREEN", value);
+        assert!(draft_discovery_allowed(&enabled), "{value}");
+        env.clear("STRATA_POLY_DRAFT_SCREEN");
+    }
     assert!(draft_discovery_allowed(&enabled));
 }
 

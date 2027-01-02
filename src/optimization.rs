@@ -76,6 +76,7 @@ pub fn draft_discovery_allowed(args: &[String]) -> bool {
     let window = last_engine_value(args, "--window")
         .parse::<i64>()
         .unwrap_or(0);
+    let draft_screen = env_value("STRATA_POLY_DRAFT_SCREEN").to_ascii_lowercase();
     q4 && window != 1
         && !has_engine_option(
             args,
@@ -86,10 +87,14 @@ pub fn draft_discovery_allowed(args: &[String]) -> bool {
                 "--batch-mtp",
                 "--draft-vocab",
                 "--draft-vocab-file",
+                "--dmtp",
+                "--draft-screen",
             ],
         )
         && env_value("STRATA_QWEN4_DRAFT_VOCAB_FILE").is_empty()
         && env_value("STRATA_POLY_DF2_VOCAB").is_empty()
+        && env_value("STRATA_POLY_DMTP_DIR").is_empty()
+        && !matches!(draft_screen.as_str(), "1" | "on" | "true" | "yes")
         && !env_value("STRATA_QWEN4_DRAFT_HEAD2").starts_with('1')
 }
 
