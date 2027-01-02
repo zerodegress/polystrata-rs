@@ -89,6 +89,21 @@ while IFS= read -r line; do
 done
 "#;
 
+const POLY20_SCRIPT: &str = r#"#!/bin/sh
+printf 'READY 1024 own shm=1\n'
+while IFS= read -r line; do
+  case "$line" in
+    QUIT*) exit 0 ;;
+    ENC*)
+      set -- $line
+      printf '\123\126\105\061\002\000\000\000\002\000\000\000\001\000\000\000\001\000\000\000' > "$3"
+      printf '\000\000\000\000\000\000\000\000' >> "$3"
+      printf 'OK 2 1 1 5 grid=1x1\n'
+      ;;
+  esac
+done
+"#;
+
 #[test]
 fn test_image_bytes_decoding() {
     let jpeg_prefix = vec![0xff, 0xd8, 0xff];
@@ -254,6 +269,18 @@ async fn test_vision_prompt_budget_and_single_record() {
     let cleanup = encoder.encode_images(&mut multi, 4).await.unwrap();
     assert_eq!(multi.messages[0].parts[1].rows, 2);
     assert!(Path::new(&multi.picture_file).exists());
+    drop(cleanup);
+    encoder.close().await;
+}
+
+#[tokio::test]
+async fn test_vision_accepts_poly20_ready_and_ok_extras() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = write_stub(dir.path(), "poly20-stub.sh", POLY20_SCRIPT);
+    let encoder = VisionEncoder::new(stub_config(&stub, Vec::new()), Duration::from_secs(5));
+    let mut request = request_with_images(&["/9j/"]);
+    let cleanup = encoder.encode_images(&mut request, 4).await.unwrap();
+    assert_eq!(request.messages[0].parts[0].rows, 2);
     drop(cleanup);
     encoder.close().await;
 }
