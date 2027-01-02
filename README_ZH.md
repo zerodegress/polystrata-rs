@@ -25,6 +25,8 @@
 - **Protocol Buffers 编译器**（`protoc`），构建阶段用于编译 `internal/backend/backend.proto`
 - **`strata-poly`** 引擎可执行文件及受支持的 GGUF 模型（如需图像输入，还需视觉编码器及对应 `mmproj` 文件）
 
+引擎与 Vision 的 stdin/stdout 协议已按 PolyStrata v0.2.20-poly.20 验证。
+
 ## 快速开始
 
 ### 1. 构建
@@ -232,6 +234,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 - 自动发现模型同级 sidecar 文件（`<model-stem>.expert-profile.txt`、`<model-stem>.draft_vocab.bin`，以及目录无歧义时的目录级同名文件），校验合法后原子导入。
+- 当 `engine.args` 含 `--dmtp` 或 `--draft-screen`、`STRATA_POLY_DMTP_DIR` 非空，或 `STRATA_POLY_DRAFT_SCREEN` 为真值（`1`/`on`/`true`/`yes`，大小写不敏感）时，跳过托管 `draft-vocab.bin` 发现。
 - 通过 `profile.lock` 防止多实例并发写入冲突；若锁已被其他进程持有，次实例将记录日志并回退为不附加托管优化参数。
 - 开启 `adaptive_vocab` 后，仅统计正常完成且未取消请求中的非控制 token 频次，每 30 秒及优雅退出时落盘，在累计观测达到阈值后重建托管 `draft-vocab.bin`。
 

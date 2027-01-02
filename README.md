@@ -25,6 +25,8 @@ A single-binary Rust rewrite of [`polystrata-go`](https://github.com/zerodegress
 - **Protocol Buffers compiler** (`protoc`), required at build time to compile `internal/backend/backend.proto`
 - **`strata-poly`** engine binary and a supported GGUF model (plus a vision encoder and `mmproj` file if using image inputs)
 
+Engine and vision stdin/stdout protocols are verified against PolyStrata v0.2.20-poly.20.
+
 ## Quick Start
 
 ### 1. Build
@@ -232,6 +234,7 @@ Unless disabled (`data_dir: "-"`), `polystrata-rs` computes a SHA-256 model fing
 ```
 
 - Sidecar files next to the model (`<model-stem>.expert-profile.txt`, `<model-stem>.draft_vocab.bin`, or directory-level equivalents when unambiguous) are validated and atomically imported.
+- Managed `draft-vocab.bin` discovery is skipped when `--dmtp` or `--draft-screen` appears in `engine.args`, when `STRATA_POLY_DMTP_DIR` is non-empty, or when `STRATA_POLY_DRAFT_SCREEN` is truthy (`1`/`on`/`true`/`yes`, case-insensitive).
 - `profile.lock` prevents conflicting writes across concurrent wrapper instances; if already held, the secondary instance logs a warning and runs without managed optimization flags.
 - When `adaptive_vocab` is enabled, non-control token frequencies from completed, non-canceled requests are flushed every 30 seconds and on graceful shutdown, rebuilding `draft-vocab.bin` once sufficient observations accumulate.
 

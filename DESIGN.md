@@ -1,6 +1,6 @@
 # PolyStrata Rust 设计与对齐规范
 
-本文件记录 `polystrata-rs` 的整体架构、协议规范、二进制磁盘格式，以及与上游 [`zerodegress/polystrata-go`](https://github.com/zerodegress/polystrata-go)（commit `724c2b428ff30a94410610ffa188c3dbffcf26d4`）的行为对齐说明。上游 Go 源码与测试是核心行为基准；少量有意的扩展或实现差异均在第 8 节明确列出。
+本文件记录 `polystrata-rs` 的整体架构、协议规范、二进制磁盘格式，以及与上游 [`zerodegress/polystrata-go`](https://github.com/zerodegress/polystrata-go)（commit `724c2b428ff30a94410610ffa188c3dbffcf26d4`）的行为对齐说明。引擎与 Vision 的 stdin/stdout 协议及 CLI 接口已按 PolyStrata v0.2.20-poly.20 验证。上游 Go 源码与测试是核心行为基准；少量有意的扩展或实现差异均在第 8 节明确列出。
 
 ## 目录
 
@@ -93,7 +93,7 @@ flowchart LR
 
 | 方向 | 格式 | 语义 |
 |---|---|---|
-| 引擎→服务 | `READY <context> stop`（可带额外字段） | context 必须为正整数；启动完成 |
+| 引擎→服务 | `READY <context> stop`（第三字段必须为 `stop`，可带额外尾随字段） | context 必须为正整数；启动完成 |
 | 引擎→服务 | `ERR <text>` | 启动阶段直接失败；生成阶段除非已进入 STOP，否则返回引擎拒绝错误 |
 | 服务→引擎 | `<command>\n` | 支持单次写入超时 5s；`GEN n [params...] <ids>\n`、`GENI n image_pad=<id> [params...] <picture-file> <ids>\n`、`STOP\n`、`QUIT\n` |
 | 引擎→服务 | `T <id>`（`T` 后空格，可多空格/可选负号，尾部允许空格/`\r`） | token 事件；`T\t` 解析为坏 token 并导致引擎被强杀（非 STOP 阶段）。越界 token 由输出层报错 |
@@ -104,6 +104,7 @@ flowchart LR
 
 可靠性规则：
 
+- stdout 容错：启动阶段忽略 `READY` 之前的辅助行（如 `INFO`）；生成阶段仅 `RESUME`/`PP` 重置进度、`T` 输出 token、`DONE`/`ERR` 终止本次生成，其余 stdout 行（如 `CSTAT`、`TTRACE`、`SERR`）一律忽略，不计入 token、进度或终态；`TTRACE`、`BT` 等诊断输出不是 token 事件。既有 `GEN`/`GENI`/`STOP`/`QUIT` 协议不变。
 - 进度计时默认 300s；prefill 推进与新 token 重置，重置节流间隔 `min(1s, timeout/4)`。超时置 stalled 标志并发送 `STOP`。
 - 取消（客户端断开或服务停机）发送 `STOP`，进度计时停止并忽略后续 token/进度；等待终态 `DONE`/`ERR`，宽限默认 15s；宽限耗尽则强杀进程并返回组合错误。处于 STOP 阶段到达的 `DONE` 不会返回 `length`（统一 `stop`），返回原始取消/超时错误；`ERR` 若处于 STOP 返回取消错误。
 - 只有在 STOP 之前到达的 token 才进入频次 pending；仅当完成时无取消错误才提交频次。
@@ -114,9 +115,9 @@ flowchart LR
 ## 5. Vision 子进程
 
 - 仅当消息含 image part 时使用；禁用、缺 mmproj/executable、图片数超过 `limit_images`、非 base64 或非 data:image/...;base64 均报 `invalid image input`。
-- 启动命令 `executable --mmproj <mmproj> <args...>`，等待首行 `READY `（前缀匹配）受 progress timeout 限制；失败/超时杀进程。Linux 优先在 `/dev/shm` 创建 `polystrata-*` 临时目录，否则用系统临时目录；路径含空白或 `=` 报错。
-- 每次 `ENC <img> <rec>` 读取一行输出；`ERR ...` 映射无效图片；`OK <rows>` 要求 rows ≥ 1 且不超过剩余 context 预算，否则 prompt 过长。空闲 120s 自动 `QUIT` 并最多等 3s 后强杀；退出时关闭。
-- 嵌入记录 20 字节头：`SVE1`、rows(u32 LE)、width(u32 LE)、height(u32 LE)、row_width(u32 LE)，后接 rows*row_width*4 字节数据；要求 rows 匹配请求、内积尺寸一致、row_width>0、rows ≤ 1M、文件大小精确为 `20+rows*row_width*4`。单图直接使用记录文件并校验；多图按顺序拼接完整记录到 `embeddings` 文件。请求结束清理临时目录。
+- 启动命令 `executable --mmproj <mmproj> <args...>`，等待首行 `READY `（仅要求该前缀，可带 `own shm=1` 等额外能力字段）受 progress timeout 限制；失败/超时杀进程。Linux 优先在 `/dev/shm` 创建 `polystrata-*` 临时目录，否则用系统临时目录；路径含空白或 `=` 报错。
+- 每次 `ENC <img> <rec>` 读取一行输出；`ERR ...` 映射无效图片；`OK <rows>` 解析首个计数并容忍 `nx ny ms grid=...` 等后续字段，要求 rows ≥ 1 且不超过剩余 context 预算，否则 prompt 过长。空闲 120s 自动 `QUIT` 并最多等 3s 后强杀；退出时关闭。
+- 嵌入记录 20 字节头：`SVE1`、rows(u32 LE)、width(u32 LE)、height(u32 LE)、row_width(u32 LE)，后接 rows*row_width*4 字节数据；要求 rows 匹配请求、内积尺寸一致、row_width>0、rows ≤ 1M、文件大小精确为 `20+rows*row_width*4`。单图直接使用记录文件并校验；多图按顺序拼接完整记录到 `embeddings` 文件。`ENC` 文件模式仍使用 `SVE1` 单图记录并沿用上述校验。请求结束清理临时目录。
 
 ## 6. 优化状态目录与二进制格式
 
@@ -128,6 +129,7 @@ flowchart LR
 - `profile.lock`：创建/读写模式 0600，非阻塞独占文件锁（flock 语义）。锁由运行中的引擎生命周期持有；第二个 wrapper 获取失败时记录日志并退化为不使用托管优化参数。
 - `expert-profile.txt`：字节上限 4MiB；每非空行 3 个空白分隔字段 `layer expert count`；layer ∈ [0, blocks-nextn)、expert ∈ [0, experts)、count 为正整数、重复 `(layer,expert)` 非法、至少一行。
 - `draft-vocab.bin`：小端 u32 token ID 数组；长度非零、4 的倍数、数量 ≤ 词表；每个 ID < 词表且不重复。导入上限 `4 * vocab` 字节。
+- 托管 draft-vocab 发现仅在具备 `--draft-head-q4`（或 `STRATA_QWEN4_DRAFT_HEAD_Q4=1`）且 `--window != 1` 时尝试；原有排除（`--no-draft`、`--draft-model`、`--dflash2`、`--batch-mtp`、`--draft-vocab`、`--draft-vocab-file`，`STRATA_QWEN4_DRAFT_VOCAB_FILE` / `STRATA_POLY_DF2_VOCAB` 非空，`STRATA_QWEN4_DRAFT_HEAD2` 以 `1` 开头）保持不变。此外，engine args 含精确 token `--dmtp` 或 `--draft-screen`、`STRATA_POLY_DMTP_DIR` 非空，或 `STRATA_POLY_DRAFT_SCREEN` 大小写不敏感为 `1`/`on`/`true`/`yes` 时同样禁用。
 - Sidecar 发现：优先 `<model-stem>.<name>`（如 `model.draft_vocab.bin` / `model.expert-profile.txt`）；若目录中除本模型/同组分片/mmproj 外还有其他 `.gguf`，则不再尝试目录级 `draft_vocab.bin` / `expert-profile.txt`。导入采用同目录 `.import-*` 临时文件 + fsync + rename 原子替换；已有目标文件仅在读取成功时校验，不再覆盖或重新导入。
 - `adaptive_vocab=true`：`v1/models/<fp>/token-frequency-v1-<tokenizer-fp>.bin` 为按 token ID 索引的小端 u64 固定长度直方图。启动读取必须长度精确，否则禁用频次收集并记录日志。仅统计非控制 token（type 非 3/4），在成功且未被取消的请求提交；累加饱和到 u64::MAX；每 30s 且仅在 dirty 时落盘，优雅退出时 flush 并等待 writer 结束（失败恢复 dirty）。
 - 自适应 draft：先取合法 base（失败则空），按频次降序、ID 升序追加未 seen 的非控制候选，直到 seen+追加 token 覆盖 ≥ `floor(total * 0.99)` 的观测次数；总观测 ≥1000 且结果通过 `validDraft` 时覆盖托管 `draft-vocab.bin`。无种子时可构建英文种子+CJK 范围的 `draft-vocab-base-v1.bin`。
@@ -165,9 +167,9 @@ cargo test
 - **单元测试（`src/` 内联 `#[cfg(test)]`）**：token 行解析、`completion_metrics` 指标计算、图像解码、SVE1 记录校验与空闲超时回收。
 - **`tests/tokenizer_tests.rs`**：合成 GGUF 元数据读取、Arena 字符串、Qwen4/Inkling 切分与模板渲染、prompt 预算与取消、视觉行占位，以及受 `POLYSTRATA_TEST_GGUF` 门控的可选真实 GGUF 测试（未设置环境变量时跳过）。
 - **`tests/tools_tests.rs`**：工具 schema 与参数规范化、历史校验与重排、Qwen XML/JSON 与 Inkling 原生工具块解析、流式 UTF-8 与 stop 边界。
-- **`tests/vision_tests.rs`**：inline/data-URL 解码、SVE1 记录校验与拼接、vision 配置/错误响应、空闲超时与 `QUIT` 退出。
-- **`tests/config_optimization_tests.rs`**：配置路径解析、默认采样/惩罚规则、状态目录优先级、模型分片与指纹、sidecar 发现与原子导入、`profile.lock`、词频直方图与自适应 draft 构建。
-- **`tests/engine_reliability_tests.rs`**：引擎启动与 `--serve` 补齐、异常行/超长行/坏 token 处理、STOP 与 receiver 丢弃回收、进度超时、准入与队列语义、profile 锁与频次提交。
+- **`tests/vision_tests.rs`**：inline/data-URL 解码、SVE1 记录校验与拼接、vision 配置/错误响应、空闲超时与 `QUIT` 退出，以及 PolyStrata v0.2.20-poly.20 的 `READY`/`OK` 附加字段兼容（合法 SVE1 记录）。
+- **`tests/config_optimization_tests.rs`**：配置路径解析、默认采样/惩罚规则、状态目录优先级、模型分片与指纹、sidecar 发现与原子导入、`profile.lock`、词频直方图与自适应 draft 构建，以及 `draft_discovery_rules` 的 draft 发现条件（含新增 `--dmtp`/`--draft-screen` 与 `STRATA_POLY_DMTP_DIR`、`STRATA_POLY_DRAFT_SCREEN` 语义）。
+- **`tests/engine_reliability_tests.rs`**：引擎启动与 `--serve` 补齐、异常行/超长行/坏 token 处理、STOP 与 receiver 丢弃回收、进度超时、准入与队列语义、profile 锁与频次提交，以及 PolyStrata v0.2.20-poly.20 辅助 stdout 行容错（`tests/support/poly20_engine.sh`：`READY` 前 `INFO`、生成期 `CSTAT`/`TTRACE`/`SERR` 均被忽略）。
 - **`tests/api_tests.rs`**：`/health`、`/stats`、`/v1/models`、`/tokenize`、`/detokenize`、流式与非流式 `/v1/chat/completions`、取消恢复、请求体上限与 `429`/`400`/`504` 错误映射。
 - **`tests/grpc_tests.rs`**：LocalAI gRPC loopback 限制、`LoadModel`/`Free`、`Predict`/`PredictStream`、`TokenizeString`/`Detokenize`、选项映射与非法选项拒绝。
 - **`tests/cli_smoke.rs`**：编译产物端到端 CLI 冒烟测试（`-check-config` 与 HTTP 服务拉起）。
