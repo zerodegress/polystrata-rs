@@ -221,6 +221,25 @@ async fn mock_engine_start_close_and_queue_recycling() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poly20_auxiliary_stdout_lines_are_ignored() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let engine = start_mock("poly20_engine.sh").await;
+        assert_eq!(engine.max_context(), 512);
+        let mut generation = start_generation(&engine, b"GEN 2 1,2\n").await;
+        let (tokens, result) = collect_until_finished(&mut generation).await;
+        assert_eq!(tokens, vec![65, 66]);
+        let result = result.unwrap();
+        assert_eq!(result.prompt_tokens, 4);
+        assert_eq!(result.tokens, 2);
+        assert_eq!(result.finish, "stop");
+        assert!(engine.healthy());
+        engine.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn progress_timeout_categories_and_recovery() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let engine = start_mock("mock_engine.sh").await;
